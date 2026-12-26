@@ -1,5 +1,5 @@
 # Share the verified Python/OS trust store and patched pip across both stages.
-FROM python:3.12-slim@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704 AS python-base
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS python-base
 
 # Bootstrap the patched vendored trust bundle with the independently published
 # PSF wheel hash, even when the base image's pip still carries the old CA.
