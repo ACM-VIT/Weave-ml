@@ -1487,17 +1487,20 @@ async def refresh_repository(request: RepositoryRefreshJob, http_request: Reques
 
 
 async def require_erasure_capability(request: Request) -> None:
+    # This capability is independent of the rotating service authentication keys.
+    from config import constant_time_secret_matches as capability_matches
+
     name = "x-account-erasure-capability"
     supplied = request.headers.getlist(name)
     # Remove all copies before invoking the worker or any downstream handler.
     del MutableHeaders(raw=request.scope["headers"])[name]
     expected = os.getenv("ACCOUNT_ERASURE_CAPABILITY", "")
     if not re.fullmatch(r"[0-9a-f]{64}", expected) or any(
-        constant_time_secret_matches(os.getenv(key), expected)
+        capability_matches(os.getenv(key), expected)
         for key in ("INTERNAL_API_SECRET", "INTERNAL_API_SECRET_PREVIOUS", "SCORING_CAPTURE_CAPABILITY")
     ):
         raise HTTPException(status_code=503, detail="Profile erasure is not configured.")
-    if len(supplied) != 1 or not constant_time_secret_matches(supplied[0], expected):
+    if len(supplied) != 1 or not capability_matches(supplied[0], expected):
         raise HTTPException(status_code=403, detail="Profile erasure is not authorized.")
 
 
