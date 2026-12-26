@@ -3,18 +3,19 @@ name = "gh-social-ml"
 version = "0.1.0"
 description = "Machine-learning and offline data pipelines for GitSocial"
 readme = "README.md"
-requires-python = ">=3.10,<3.15"
+requires-python = ">=3.11,<3.15"
 dependencies = [
     "fastapi>=0.110.0",
     "httpx>=0.27.0",
     "numpy",
     "pg8000",
     "python-dotenv",
-    "qdrant-client>=1.18.0,<2",
+    # Keep the client within one minor of the supported 1.18 server.
+    "qdrant-client>=1.18.0,<1.20",
     "redis>=5.0.0",
     "requests",
     "schedule",
-    "sentence-transformers",
+    "sentence-transformers>=5.7,<6",
     "torch",
     "uvicorn>=0.28.0",
 ]
@@ -32,7 +33,13 @@ dev = [
 [tool.uv]
 package = false
 # GHSA-6q48-6c7w-9gw2: exclude compromised emSign ECC G3 from runtime TLS.
-constraint-dependencies = ["certifi>=2026.10.19"]
+# The patched filelock and Transformers releases require Python 3.11 or newer.
+constraint-dependencies = [
+    "certifi>=2026.10.19",
+    "filelock>=4.3.0",
+    "setuptools>=84.1.0",
+    "transformers>=5.25.0,<6",
+]
 
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }

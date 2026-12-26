@@ -400,6 +400,9 @@ def test_lifecycle_cas_new_content_readback_cannot_repair_old_request_summary():
     body['repository']['lifecycle'] = observation(archived=True)
     request = RepositoryJob.model_validate(body)
     winning_artifact = _artifact()
+    # Qdrant deletes null fields on set_payload. Give the winner actual
+    # provenance so a stale repair clearing or replacing it fails this check.
+    winning_artifact._reuse_key = "ab" * 32
     winning_payload = {
         'content_version': 8, 'content_job_id': str(uuid.uuid4()), 'content_hash': 'new-content-hash',
         **card_summary_payload(winning_artifact),
