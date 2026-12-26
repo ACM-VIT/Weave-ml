@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 from copy import deepcopy
 import hashlib
 from datetime import datetime, timezone
-import math
 import re
 from typing import Any, TYPE_CHECKING
 import logging
@@ -291,9 +290,8 @@ class RepositoryEnricher:
                 result.payload["readme_default_branch"] = readme.default_branch
                 result.payload["readme_base_url"] = readme.base_url
                 result.payload["extracted_paragraphs"] = readme.extracted_paragraphs
-                result.payload["readme_to_codebase_ratio"] = self._readme_to_codebase_ratio(
-                    readme.readme_length, int(result.raw_repository.get("size") or 0)
-                )
+                if total := result.payload.get("language_total_size"):
+                    result.payload["readme_to_codebase_ratio"] = round(readme.readme_length / total, 8)
             enriched.append(result)
 
         return enriched
@@ -385,21 +383,9 @@ class RepositoryEnricher:
             base_url=readme_base_url,
         )
 
-        # Star history and events approximation
-        stargazers = [{"starred_at": edge.get("starredAt")} for edge in data.get("stargazers", {}).get("edges", [])]
-        
-        # We approximate events with commits to the default branch
-        events = []
-        commits = data.get("defaultBranchRef", {}).get("target", {}).get("history", {}).get("nodes", [])
-        for commit in commits:
-            events.append({
-                "type": "PushEvent",
-                "created_at": commit.get("committedDate")
-            })
-
-        # Contributor/community evidence is not collected by this bounded query.
-        # Keep the compatibility list empty; never infer counts from its owner.
-        contributors = []
+        branch = data.get("defaultBranchRef") or {}
+        history = (branch.get("target") or {}).get("history") or {}
+        commits = history.get("nodes") or []
 
         # Construct raw_repository (REST equivalent structure for downstream compatibility)
         raw_repository = {
@@ -414,7 +400,6 @@ class RepositoryEnricher:
             "updated_at": data.get("updatedAt"),
             "pushed_at": data.get("pushedAt"),
             "default_branch": default_branch,
-            "size": 0, # Cannot get size from GraphQL repo directly easily without languages sum
             "stargazers_count": data.get("stargazerCount", 0),
             "watchers_count": data.get("watchers", {}).get("totalCount", 0),
             "language": primary_language,
@@ -422,6 +407,7 @@ class RepositoryEnricher:
             "open_issues_count": data.get("issues", {}).get("totalCount", 0),
             "pull_requests_count": data.get("pullRequests", {}).get("totalCount", 0),
             "owner": {
+                "kind": {"Organization": "organization", "User": "user"}.get(data.get("owner", {}).get("__typename")),
                 "login": data.get("owner", {}).get("login"),
                 "github_id": str(data.get("owner", {}).get("databaseId") or ""),
             } if data.get("owner") else None,
@@ -446,9 +432,8 @@ class RepositoryEnricher:
                 'lineage_observed_at': lineage.observed_at,
             })
 
-        # Calculate size from languages sum as fallback
-        if languages:
-            raw_repository["size"] = sum(languages.values()) // 1024
+        if total is not None:
+            raw_repository["size"] = total // 1024
 
         recent_commits = [commit.get("committedDate") for commit in commits if commit.get("committedDate")]
         payload = self.to_osiris_payload(
@@ -456,9 +441,7 @@ class RepositoryEnricher:
             readme=readme,
             topics=topics,
             languages=languages,
-            contributors=contributors,
-            events=events,
-            stargazers=stargazers,
+            language_bytes=total,
             recent_commits=recent_commits,
         )
         
@@ -485,20 +468,15 @@ class RepositoryEnricher:
         readme: ReadmeDocument,
         topics: list[str],
         languages: dict[str, int],
-        contributors: list[dict[str, Any]],
-        events: list[dict[str, Any]],
-        stargazers: list[dict[str, Any]],
+        language_bytes: int | None = None,
         recent_commits: list[str] | None = None,
     ) -> dict[str, Any]:
         full_name = repository.get("full_name") or repository.get("name") or "unknown/repository"
-        size_kb = int(repository.get("size") or 0)
         primary_language = repository.get("language") or self._primary_language(languages)
         pushed_days_ago = self._days_since(repository.get("pushed_at"))
-        deltas = self._estimate_star_deltas(repository, stargazers=stargazers, events=events)
 
-        primary_lang_str = primary_language or "Unknown"
         special_label = None
-        if primary_lang_str == "Unknown":
+        if not primary_language:
             special_label = self._classify_unknown_repo(repository.get("description"), topics)
 
         return {
@@ -507,20 +485,22 @@ class RepositoryEnricher:
             "github_id": repository.get("github_id"),
             "github_node_id": repository.get("github_node_id"),
             "owner_github_id": (repository.get("owner") or {}).get("github_id"),
+            "owner_kind": (repository.get("owner") or {}).get("kind"),
             **{field: repository[field] for field in ('is_fork', 'fork_parent_github_id',
                 'fork_family_github_id', 'lineage_source', 'lineage_observed_at') if field in repository},
-            "star_count": int(repository.get("stargazers_count") or repository.get("watchers_count") or 0),
-            "primary_language": primary_lang_str,
+            "star_count": int(repository.get("stargazers_count") or 0),
+            "primary_language": primary_language,
             "special_label": special_label,
             "readme_length": readme.readme_length,
             "readme_md": readme.readme_md,
             "readme_source_path": readme.source_path,
             "readme_default_branch": readme.default_branch,
             "readme_base_url": readme.base_url,
-            "readme_to_codebase_ratio": self._readme_to_codebase_ratio(readme.readme_length, size_kb),
-            "delta_3d": deltas[3],
-            "delta_7d": deltas[7],
-            "delta_30d": deltas[30],
+            # A partial language page cannot stand in for the full byte count.
+            **({"readme_to_codebase_ratio": round(readme.readme_length / language_bytes, 8)}
+               if language_bytes else {}),
+            # No star history in the delivery query. Commits measure activity,
+            # so leave the optional star deltas absent until actually observed.
             "extracted_paragraphs": readme.extracted_paragraphs,
             "pushed_days_ago": pushed_days_ago,
             "topics": topics,
@@ -567,64 +547,6 @@ class RepositoryEnricher:
         if not languages:
             return None
         return max(languages.items(), key=lambda item: item[1])[0]
-
-    @staticmethod
-    def _readme_to_codebase_ratio(readme_length: int, size_kb: int) -> float:
-        codebase_bytes = max(size_kb * 1024, 1)
-        return round(readme_length / codebase_bytes, 8)
-
-    def _estimate_star_deltas(
-        self,
-        repository: dict[str, Any],
-        *,
-        stargazers: list[dict[str, Any]],
-        events: list[dict[str, Any]],
-    ) -> dict[int, int]:
-        windows = {3: 0, 7: 0, 30: 0}
-        now = datetime.now(timezone.utc)
-        timestamps = [self._parse_datetime(item.get("starred_at")) for item in stargazers if item.get("starred_at")]
-        timestamps = sorted([value for value in timestamps if value])
-        total_stars = int(repository.get("stargazers_count") or repository.get("watchers_count") or 0)
-
-        if timestamps:
-            if len(timestamps) >= total_stars or len(timestamps) < 100:
-                for days in windows:
-                    windows[days] = sum(1 for value in timestamps if (now - value).days <= days)
-                return windows
-
-            n = len(timestamps)
-            if n >= 2:
-                oldest_ts = timestamps[0]
-                newest_ts = timestamps[-1]
-                span_seconds = (newest_ts - oldest_ts).total_seconds()
-                span_days = span_seconds / 86400.0
-                if span_days < 0.1:
-                    span_days = 0.1
-
-                recent_rate = n / span_days
-                oldest_days_ago = (now - oldest_ts).total_seconds() / 86400.0
-
-                for W in windows:
-                    if W <= oldest_days_ago:
-                        windows[W] = sum(1 for ts in timestamps if (now - ts).total_seconds() / 86400.0 <= W)
-                    else:
-                        observed = n
-                        t_diff = W - oldest_days_ago
-                        decay_constant = 0.05
-                        extrapolated = recent_rate * (1.0 - math.exp(-decay_constant * t_diff)) / decay_constant
-                        windows[W] = min(int(round(observed + extrapolated)), total_stars)
-                return windows
-
-        push_events = [event for event in events if event.get("type") in {"PushEvent", "CreateEvent", "PullRequestEvent", "IssuesEvent"}]
-        pushed_days_ago = self._days_since(repository.get("pushed_at"))
-        stars = total_stars
-        activity_multiplier = min(len(push_events) / 30.0, 1.0)
-        recency_multiplier = 1.0 if pushed_days_ago <= 3 else 0.6 if pushed_days_ago <= 7 else 0.25 if pushed_days_ago <= 30 else 0.05
-        baseline_monthly = max(int((stars ** 0.5) * activity_multiplier * recency_multiplier), 0)
-        windows[30] = baseline_monthly
-        windows[7] = min(windows[30], max(int(baseline_monthly * 0.35), 0))
-        windows[3] = min(windows[7], max(int(baseline_monthly * 0.18), 0))
-        return windows
 
     @staticmethod
     def _days_since(value: str | None) -> int:

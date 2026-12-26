@@ -617,3 +617,31 @@ def test_provider_language_observation_is_optional_bounded_and_strict():
     assert len(RepositorySource(**{**value, "language_breakdown": distinct[:100]}).language_breakdown) == 100
     with pytest.raises(ValidationError):
         RepositorySource(**{**value, "language_breakdown": distinct})
+
+
+def test_empty_default_branch_and_watchers_do_not_fabricate_stars_or_commits():
+    from acquisition.repository_enricher import RepositoryEnricher
+
+    data = dict(nameWithOwner="owner/empty", databaseId=123, id="R_empty",
+                owner={"login": "owner", "databaseId": 456, "__typename": "Organization"}, repositoryTopics={"nodes": []},
+                languages={"edges": [], "totalSize": 0}, defaultBranchRef=None,
+                stargazerCount=0, watchers={"totalCount": 8})
+    enriched = RepositoryEnricher(graphql_client=object())._process_graphql_data(data, None, None, readme_text="")
+    record = repository_upsert_record(enriched)
+    assert record["star_count"] == 0
+    assert not record.get("recent_commits")
+    assert record["primary_language"] is None
+    assert "readme_to_codebase_ratio" not in record
+
+    data.update(stargazerCount=10000, defaultBranchRef={"target": {"history": {
+        "nodes": [{"committedDate": "2026-01-01T00:00:00Z"}] * 10,
+    }}}, languages={"totalSize": 1000000, "edges": [{"size": 102400, "node": {"name": "Rust"}}]})
+    client = SimpleNamespace(
+        get_repositories_batch=lambda *a, **kw: {"owner/empty": data},
+        get_readme=lambda *a: "abc " * 120,
+    )
+    populated, = RepositoryEnricher(graphql_client=client).get_repositories_batch(["owner/empty"])
+    observed = repository_upsert_record(populated)
+    assert observed["owner_kind"] == "organization"
+    assert observed["readme_to_codebase_ratio"] == round(populated.readme.readme_length / 1000000, 8)
+    assert not {"delta_3d", "delta_7d", "delta_30d"}.intersection(observed)
