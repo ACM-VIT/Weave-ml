@@ -145,6 +145,15 @@ def test_valid_production_environment_passes() -> None:
     assert validate_production_config(valid_production_env()) == []
 
 
+def test_optional_erasure_authority_cannot_be_shared_with_serving_or_capture() -> None:
+    environment = valid_production_env()
+    key = "ACCOUNT_ERASURE_CAPABILITY"
+    environment[key] = token_hex(32)
+    assert not issue_names(environment)
+    environment["SCORING_CAPTURE_CAPABILITY"] = environment[key]
+    assert key in issue_names(environment)
+
+
 def test_ranker_device_preflight_does_not_require_target_hardware() -> None:
     environment = valid_production_env()
     environment["V2_HEAVY_RANKER_DEVICE"] = "cuda"

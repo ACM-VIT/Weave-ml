@@ -840,6 +840,17 @@ def validate_production_config(
                 "must not be present in the online API/feedback env file",
             )
 
+    # Serving remains available when account erasure has not been provisioned.
+    erasure = env.get("ACCOUNT_ERASURE_CAPABILITY")
+    if erasure and (
+        not re.fullmatch(r"[0-9a-f]{64}", erasure)
+        or erasure in (secret, env.get("INTERNAL_API_SECRET_PREVIOUS"), env.get("SCORING_CAPTURE_CAPABILITY"))
+    ):
+        validator.issue(
+            "ACCOUNT_ERASURE_CAPABILITY",
+            "requires an independent 64-character lowercase hexadecimal credential",
+        )
+
     _validate_feedback(validator)
     _validate_vector_and_model(validator)
     _validate_card_summary(validator)

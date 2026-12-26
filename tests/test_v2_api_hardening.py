@@ -129,6 +129,10 @@ def test_profile_erasure_needs_separate_authority_and_blocks_replayed_onboarding
     with patch("api.v2.producer"), patch("api.v2.user_vector_lock", return_value=lease), patch(
         "api.v2.user_profile_store", return_value=store
     ), patch("api.v2.onboarding_pipeline") as pipeline:
+        with monkeypatch.context() as rotation:
+            rotation.setenv("INTERNAL_API_SECRET_PREVIOUS", "2" * 64)
+            assert client.post(path, headers=headers, json=request).status_code == 503
+            store.erase_user.assert_not_called()
         response = client.post(path, headers=headers, json=request)
         assert response.status_code == 200, response.text
         assert response.json() == {"erased": True, "job_id": str(job.job_id), "user_id": str(job.user_id)}

@@ -22,7 +22,7 @@ from utils.deadline import current_deadline
 
 _TRACEPARENT = re.compile(r"00-([0-9a-f]{32})-([0-9a-f]{16})-(00|01)")
 _OPERATIONS = frozenset({
-    "search", "recommendation", "feedback", "embed", "refresh", "onboard",
+    "search", "recommendation", "feedback", "embed", "refresh", "onboard", "profile_erasure",
     "health", "metrics", "other", "embedding",
 })
 _OUTCOMES = frozenset({"ok", "error", "timeout", "cancelled", "rejected"})
@@ -33,6 +33,7 @@ _ROUTES = {
     "/api/v2/repositories/embed": "embed",
     "/api/v2/repositories/refresh": "refresh",
     "/api/v2/users/onboard": "onboard",
+    "/api/v2/users/erase": "profile_erasure",
     "/api/v2/health": "health",
     "/api/v2/health/live": "health",
     "/api/v2/health/ready": "health",
