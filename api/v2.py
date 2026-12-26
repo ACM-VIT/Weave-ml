@@ -7,6 +7,7 @@ import copy
 import logging
 import math
 import os
+import re
 import time
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -23,6 +24,7 @@ from api.contracts import (
     RepositoryRefreshResponse, OnboardingResponse,
     FeedbackBatch,
     OnboardingJob,
+    ProfileErasureJob, ProfileErasureResponse,
     RecommendationRequest,
     RepositoryJob,
     RepositoryFeaturePatch,
@@ -68,7 +70,7 @@ from embedding.runtime import (
     embedding_runtime_drain_actions,
     user_onboarding_pipeline,
 )
-from embedding.user_profile_store import QdrantUserProfileStore
+from embedding.user_profile_store import QdrantUserProfileStore, RetentionReviewRequired
 from embedding.vector_contract import (
     repository_point_id,
     validate_repository_payload,
@@ -1181,6 +1183,8 @@ def _user_job_status(
     job_id: str,
 ) -> tuple[str, int]:
     payload = dict(point.payload or {}) if point is not None else {}
+    if "account_deleted" in payload:
+        raise HTTPException(status_code=410, detail="This profile has been retired.")
     try:
         current = int(payload.get("profile_version") or 0)
     except (TypeError, ValueError) as exc:
@@ -1476,6 +1480,43 @@ async def refresh_repository(request: RepositoryRefreshJob, http_request: Reques
             "repository_refresh",
             exc,
             request_id=str(http_request.state.request_id),
+        ) from exc
+
+
+async def require_erasure_capability(request: Request) -> None:
+    expected = os.getenv("ACCOUNT_ERASURE_CAPABILITY", "")
+    if not re.fullmatch(r"[0-9a-f]{64}", expected) or constant_time_secret_matches(
+        os.getenv("INTERNAL_API_SECRET"), expected
+    ):
+        raise HTTPException(status_code=503, detail="Profile erasure is not configured.")
+    supplied = request.headers.getlist("x-account-erasure-capability")
+    if len(supplied) != 1 or not constant_time_secret_matches(supplied[0], expected):
+        raise HTTPException(status_code=403, detail="Profile erasure is not authorized.")
+
+
+def _erase_profile_job(request: ProfileErasureJob) -> ProfileErasureResponse:
+    user_id = str(request.user_id)
+    with user_vector_lock(producer().redis, user_id, settings=feedback_settings()) as lock:
+        lock.assert_owned()
+        user_profile_store().erase_user(user_id)
+        lock.assert_owned()
+    return ProfileErasureResponse(erased=True, user_id=request.user_id, job_id=request.job_id)
+
+
+@router.post("/users/erase", response_model=ProfileErasureResponse,
+             dependencies=[Depends(require_internal_secret), Depends(require_erasure_capability)])
+async def erase_profile(request: ProfileErasureJob, http_request: Request):
+    """Remove one retired account's profile and permanently fence its UUID."""
+    try:
+        return await run_onboarding_job(_erase_profile_job, request)
+    except (EmbeddingCapacityError, EmbeddingDeadlineExceeded) as exc:
+        raise HTTPException(status_code=503, detail="Profile erasure capacity unavailable.",
+                            headers={"Retry-After": "2"}) from exc
+    except RetentionReviewRequired as exc:
+        raise HTTPException(status_code=409, detail="Retention review required.") from exc
+    except Exception as exc:
+        raise _operation_error(
+            "profile_erasure", exc, request_id=str(http_request.state.request_id),
         ) from exc
 
 

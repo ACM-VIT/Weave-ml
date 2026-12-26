@@ -529,6 +529,18 @@ class OnboardingProfile(StrictModel):
         return self
 
 
+class ProfileErasureJob(StrictModel):
+    schema_version: Literal[2]
+    job_id: uuid.UUID
+    user_id: uuid.UUID
+
+
+class ProfileErasureResponse(StrictModel):
+    erased: Literal[True]
+    job_id: uuid.UUID
+    user_id: uuid.UUID
+
+
 class OnboardingJob(StrictModel):
     schema_version: Literal[2]
     job_id: uuid.UUID

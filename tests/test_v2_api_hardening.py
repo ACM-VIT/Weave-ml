@@ -4,7 +4,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -111,6 +111,32 @@ def test_stale_onboarding_skips_embedding_inference() -> None:
 
     assert exc_info.value.status_code == 409
     pipeline_factory.assert_not_called()
+
+
+def test_profile_erasure_needs_separate_authority_and_blocks_replayed_onboarding(monkeypatch):
+    job = _onboarding_job()
+    request = job.model_dump(mode="json", include={"job_id", "user_id", "schema_version"})
+    path = "/api/v2/users/erase"
+    client = TestClient(api_main.app)
+    headers = {"x-internal-secret": "1" * 64}
+    monkeypatch.setenv("INTERNAL_API_SECRET", headers["x-internal-secret"])
+    monkeypatch.setenv("ACCOUNT_ERASURE_CAPABILITY", "2" * 64)
+    assert client.post(path, headers=headers, json=request).status_code == 403
+    headers["x-account-erasure-capability"] = "2" * 64
+    store = MagicMock()
+    store.retrieve_user.return_value = SimpleNamespace(payload={"account_deleted": True})
+    lease = nullcontext(SimpleNamespace(assert_owned=MagicMock()))
+    with patch("api.v2.producer"), patch("api.v2.user_vector_lock", return_value=lease), patch(
+        "api.v2.user_profile_store", return_value=store
+    ), patch("api.v2.onboarding_pipeline") as pipeline:
+        response = client.post(path, headers=headers, json=request)
+        assert response.status_code == 200, response.text
+        assert response.json() == {"erased": True, "job_id": str(job.job_id), "user_id": str(job.user_id)}
+        store.erase_user.assert_called_once_with(str(job.user_id))
+        with pytest.raises(HTTPException) as denied:
+            _onboard_user_job(job)
+        assert denied.value.status_code == 410
+        pipeline.assert_not_called()
 
 
 def test_onboarding_timeout_is_reported_as_retryable(monkeypatch) -> None:

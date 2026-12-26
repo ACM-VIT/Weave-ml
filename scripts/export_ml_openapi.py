@@ -9,7 +9,7 @@ from pathlib import Path
 PRODUCT_PATHS = (
     '/api/v2/recommendations/generate', '/api/v2/feedback/batch',
     '/api/v2/repositories/embed', '/api/v2/repositories/refresh',
-    '/api/v2/users/onboard', '/api/v2/search/repositories',
+    '/api/v2/users/onboard', '/api/v2/users/erase', '/api/v2/search/repositories',
     '/api/v2/model-operations', '/api/v2/model-authority',
     '/api/v2/model-operation-withdrawals', '/api/v2/model-operation-status',
 )
@@ -27,12 +27,17 @@ def build_schema() -> dict:
     schema['info']['x-online-product-database-access'] = False
     schema['components']['securitySchemes'] = {
         'InternalSecret': {'type': 'apiKey', 'in': 'header', 'name': 'x-internal-secret'},
+        'AccountErasureCapability': {'type': 'apiKey', 'in': 'header',
+            'name': 'x-account-erasure-capability', 'description': 'Restricted to the account deletion worker.'},
         'ScoringCaptureCapability': {'type': 'apiKey', 'in': 'header',
             'name': 'x-scoring-capture-capability',
             'description': 'Required in addition to InternalSecret only for explicitly negotiated scoring_capture requests.'},
     }
     for path in PRODUCT_PATHS:
         schema['paths'][path]['post']['security'] = [{'InternalSecret': []}]
+    schema['paths']['/api/v2/users/erase']['post']['security'] = [
+        {'InternalSecret': [], 'AccountErasureCapability': []},
+    ]
     schema['paths']['/api/v2/recommendations/generate']['post']['x-scoring-capture-security'] = {
         'required_when': 'scoring_capture is provided',
         'security': [{'InternalSecret': [], 'ScoringCaptureCapability': []}],
