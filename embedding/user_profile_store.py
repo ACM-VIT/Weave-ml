@@ -20,6 +20,10 @@ from .vector_contract import (
 )
 
 
+class UserProfileWriteConflict(RuntimeError):
+    """The user snapshot changed before its conditional profile write."""
+
+
 class RetentionReviewRequired(ValueError):
     """A model journal cannot be discarded by a legacy profile operation."""
 
@@ -135,8 +139,16 @@ class QdrantUserProfileStore:
             wait=True, ordering=self.models.WriteOrdering.STRONG, **options,
         )
         stored = self.retrieve_user(canonical)
-        if stored is None or stored.vector or stored.payload != marker:
-            raise RuntimeError("profile changed during erasure or readback failed")
+        if stored is not None and not stored.vector and stored.payload == marker:
+            return
+        if stored is not None and stored.payload != marker:
+            if "model_policy_sha256" in (stored.payload or {}):
+                raise RetentionReviewRequired("ordered model requires retention review")
+            if previous is None or not payload_matches(
+                stored.payload or {}, previous.payload or {}, USER_WRITE_FIELDS,
+            ):
+                raise UserProfileWriteConflict("profile changed during erasure")
+        raise RuntimeError("profile erasure readback failed")
 
     def upsert_user(
         self,

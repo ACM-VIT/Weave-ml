@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import DEFAULT, Mock, patch
 import uuid
 
 import pytest
@@ -22,7 +22,7 @@ from embedding.repository_embedding import (
     RepositoryEmbeddingResult,
     build_vector_payload,
 )
-from embedding.user_profile_store import QdrantUserProfileStore
+from embedding.user_profile_store import QdrantUserProfileStore, UserProfileWriteConflict
 from embedding.vector_contract import (
     FEEDBACK_STATE_REVISION_FIELD,
     USER_PROFILE_COLLECTION_CONTRACT,
@@ -242,6 +242,13 @@ def test_erased_profile_rejects_late_feedback_and_first_or_replayed_onboarding()
     payload = _user_payload(1, _job())
     store.upsert_user(USER_ID, _vector(), payload=payload)
     stale = store.retrieve_user(USER_ID)
+    store.upsert_user(USER_ID, _vector(1), payload=_user_payload(2, _job()))
+    current = store.retrieve_user(USER_ID)
+    # Simulate a write between the initial snapshot and the conditional erase.
+    with patch.object(store, "retrieve_user", wraps=store.retrieve_user, side_effect=[stale, DEFAULT]):
+        with pytest.raises(UserProfileWriteConflict):
+            store.erase_user(USER_ID)
+    assert store.retrieve_user(USER_ID).payload == current.payload
     store.erase_user(USER_ID)
     store.erase_user(USER_ID)
     _, write_feedback = _user_writer(client, store, "feedback")

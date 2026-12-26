@@ -20,7 +20,7 @@ from config import (
 from embedding.embeddings import aggregate_vectors
 from embedding.repository_embedding import SUPPORTED_REPOSITORY_EMBEDDING_DIMS
 from embedding.tower_cache import TowerEmbeddingCache
-from embedding.user_profile_store import QdrantUserProfileStore
+from embedding.user_profile_store import QdrantUserProfileStore, UserProfileWriteConflict
 from embedding.vector_contract import (
     FEEDBACK_STATE_REVISION_FIELD,
     USER_PROFILE_COLLECTION_CONTRACT,
@@ -54,10 +54,6 @@ _FEEDBACK_PAYLOAD_KEYS = {
 }
 
 _EXPECTED_USER_NOT_SUPPLIED = object()
-
-
-class UserProfileWriteConflict(RuntimeError):
-    """The user snapshot changed before its conditional profile write."""
 
 
 def _is_feedback_payload_key(key: str) -> bool:

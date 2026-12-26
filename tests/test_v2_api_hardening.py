@@ -19,6 +19,7 @@ from api.v2 import _onboard_user_job, _repository_job_lock_settings
 from embedding import runtime as embedding_runtime
 from embedding.runtime import EmbeddingDeadlineExceeded
 from feedback.v2 import FeedbackEventIdConflictError
+from embedding.user_profile_store import UserProfileWriteConflict
 from retrieval.v2_retriever import RecommendationBatch, RankedRepository
 
 
@@ -133,6 +134,10 @@ def test_profile_erasure_needs_separate_authority_and_blocks_replayed_onboarding
             rotation.setenv("INTERNAL_API_SECRET_PREVIOUS", "2" * 64)
             assert client.post(path, headers=headers, json=request).status_code == 503
             store.erase_user.assert_not_called()
+        with patch.object(store, "erase_user", side_effect=UserProfileWriteConflict):
+            conflict = client.post(path, headers=headers, json=request)
+            assert conflict.status_code == 503
+            assert conflict.json()["retryable"] is True
         response = client.post(path, headers=headers, json=request)
         assert response.status_code == 200, response.text
         assert response.json() == {"erased": True, "job_id": str(job.job_id), "user_id": str(job.user_id)}

@@ -71,12 +71,13 @@ from embedding.runtime import (
     embedding_runtime_drain_actions,
     user_onboarding_pipeline,
 )
-from embedding.user_profile_store import QdrantUserProfileStore, RetentionReviewRequired
+from embedding.user_profile_store import (
+    QdrantUserProfileStore, RetentionReviewRequired, UserProfileWriteConflict,
+)
 from embedding.vector_contract import (
     repository_point_id,
     validate_repository_payload,
 )
-from scripts.user_onboarding import UserProfileWriteConflict
 from feedback.v2 import (
     DurableFeedbackProducer,
     FeedbackEnqueueError,
@@ -301,6 +302,7 @@ def _is_temporary_dependency_error(exc: Exception) -> bool:
             OperationGap,
             LockAcquisitionError,
             LockLostError,
+            UserProfileWriteConflict,
             EmbeddingCapacityError,
             RuntimeRetiringError,
         ),
