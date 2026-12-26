@@ -1022,16 +1022,18 @@ class OrderedFeedbackApplier:
             raise FeedbackWriteConflict()
 
     def apply(self, event: Mapping[str, Any]) -> ApplyResult:
-        normalized = self.normalize_event(event)
-        user = self._user(normalized["user_id"])
-        # The durable deletion marker is the terminal outcome for late work.
+        if not isinstance(event, Mapping):
+            raise PermanentFeedbackError("feedback event must be an object")
+        user = self._user(self._canonical_uuid(event.get("user_id"), "user_id"))
+        # Erasure is terminal even when a policy change would reject a formerly
+        # valid event. Live profiles still validate the entire event in prepare.
         if self._payload(user) == {"account_deleted": True} and not user.vector:
             return ApplyResult("erased", 0)
         if "model_policy_sha256" in self._payload(user):
             raise FeedbackStateError("negotiated user model requires the ordered model-operation lane")
         # Legacy callers retain exactly one read and the existing fenced write.
         # The enabled coordinator calls prepare directly with pinned sources.
-        result, point = self.prepare(normalized, user=user, repository_vector=self._repository_vector)
+        result, point = self.prepare(event, user=user, repository_vector=self._repository_vector)
         if point is not None:
             self._upsert(point, expected_payload=self._payload(user))
         return result

@@ -87,7 +87,7 @@ def test_v2_api_stream_consumer_restart_qdrant_round_trip(monkeypatch):
     user_id = str(uuid.uuid4())
     repo_id = str(uuid.uuid4())
     event_id = str(uuid.uuid4())
-    late_id = str(uuid.uuid4())
+    late_id, dwell_id = str(uuid.uuid4()), str(uuid.uuid4())
     created: list[str] = []
 
     try:
@@ -229,11 +229,20 @@ def test_v2_api_stream_consumer_restart_qdrant_round_trip(monkeypatch):
             "event_id": late_id, "user_id": user_id, "repo_id": repo_id,
             "feedback_version": 2, "event_type": "like", "dwell_ms": None,
             "occurred_at": "2026-07-21T00:00:01Z",
-        }]) == (1, 0)
+        }, {
+            "event_id": dwell_id, "user_id": user_id, "repo_id": repo_id,
+            "feedback_version": 3, "event_type": "dwell", "dwell_ms": settings.dwell_min_ms,
+            "occurred_at": "2026-07-21T00:00:02Z",
+        }]) == (2, 0)
         store = QdrantUserProfileStore(client=qdrant)
         store.contract = replace(store.contract, collection_name=settings.user_collection, vector_size=2)
         store.erase_user(user_id)
-        assert restarted_consumer.run_once() == 1
+        # The worker can have a stricter dwell minimum than the admitting API.
+        stricter = replace(settings, dwell_min_ms=settings.dwell_min_ms + 1_000)
+        after_erasure = OrderedFeedbackConsumer(
+            redis_client, OrderedFeedbackApplier(qdrant, stricter), stricter,
+        )
+        assert after_erasure.run_once() == 2
         assert redis_client.xlen(settings.stream_name) == 0
         assert redis_client.xlen(settings.dead_letter_stream) == 0
         retired = store.retrieve_user(user_id)
@@ -246,6 +255,8 @@ def test_v2_api_stream_consumer_restart_qdrant_round_trip(monkeypatch):
                 settings.dead_letter_stream,
                 settings.heartbeat_key,
                 f"{settings.stream_name}:accepted:{event_id}",
+                f"{settings.stream_name}:accepted:{dwell_id}",
+                f"{settings.stream_name}:attempts:{dwell_id}",
                 f"{settings.stream_name}:accepted:{late_id}",
                 f"{settings.stream_name}:attempts:{late_id}",
                 f"{settings.stream_name}:attempts:{event_id}",
