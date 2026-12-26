@@ -237,6 +237,23 @@ def _user_point(client: QdrantClient, point_id: str):
     )[0]
 
 
+def test_erased_profile_rejects_late_feedback_and_first_or_replayed_onboarding() -> None:
+    client, store = _user_store()
+    payload = _user_payload(1, _job())
+    store.upsert_user(USER_ID, _vector(), payload=payload)
+    stale = store.retrieve_user(USER_ID)
+    store.erase_user(USER_ID)
+    store.erase_user(USER_ID)
+    _, write_feedback = _user_writer(client, store, "feedback")
+    assert not write_feedback(stale, payload)
+    assert not store.compare_and_set_user(USER_ID, _vector(), payload=payload, expected_point=None)
+    with pytest.raises(ValueError, match="retired"):
+        store.upsert_user(USER_ID, _vector(), payload=payload)
+    point = store.retrieve_user(USER_ID)
+    assert not point.vector
+    assert point.payload == {"account_deleted": True}
+
+
 def test_feedback_cursor_change_fences_stale_onboarding() -> None:
     client, store = _user_store()
     store.upsert_user(
@@ -434,7 +451,7 @@ def test_user_verification_projects_only_cas_fields(monkeypatch, writer, cursor)
     assert initial[0]["with_vectors"] is True
     assert "feedback_rejections" in initial[1][0].payload
     assert isinstance(verification[0]["with_payload"], list)
-    assert set(verification[0]["with_payload"]) == set(_USER_CAS_FIELDS)
+    assert set(verification[0]["with_payload"]) == {*_USER_CAS_FIELDS, "account_deleted"}
     assert verification[0]["with_vectors"] is False
     assert set(verification[1][0].payload) <= set(_USER_CAS_FIELDS)
     assert len(json.dumps(verification[1][0].payload)) < 500

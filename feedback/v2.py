@@ -46,6 +46,7 @@ from config import (
 )
 from embedding.vector_contract import (
     FEEDBACK_STATE_REVISION_FIELD,
+    USER_WRITE_FIELDS,
     REPOSITORY_SERVING_ELIGIBILITY_FIELD,
     REPOSITORY_SERVING_ELIGIBILITY_VERSION,
     repository_point_id,
@@ -134,13 +135,6 @@ ALPHAS = {
 
 REJECTIONS_KEY = "feedback_rejections"
 PENDING_REJECTION_KEY = "pending_feedback_rejection"
-_USER_WRITE_CAS_FIELDS = (
-    "profile_version",
-    "job_id",
-    "last_feedback_version",
-    "last_feedback_event_id",
-    FEEDBACK_STATE_REVISION_FIELD,
-)
 _DLQ_METADATA_FIELDS = {
     "source_stream",
     "source_message_id",
@@ -992,6 +986,8 @@ class OrderedFeedbackApplier:
         next attempt reads the newer profile and reapplies the ordered event.
         """
 
+        if "account_deleted" in expected_payload:
+            raise FeedbackWriteConflict()
         if "model_policy_sha256" in expected_payload:
             raise FeedbackStateError("negotiated user model requires the ordered model-operation lane")
         try:
@@ -1005,13 +1001,13 @@ class OrderedFeedbackApplier:
                     models,
                     point_id=point.id,
                     payload=expected_payload,
-                    fields=_USER_WRITE_CAS_FIELDS,
+                    fields=USER_WRITE_FIELDS,
                 ),
             )
             stored = self.qdrant.retrieve(
                 collection_name=self.settings.user_collection,
                 ids=[point.id],
-                with_payload=list(_USER_WRITE_CAS_FIELDS),
+                with_payload=list(USER_WRITE_FIELDS),
                 with_vectors=False,
             )
         except FeedbackProcessingError:
@@ -1021,13 +1017,16 @@ class OrderedFeedbackApplier:
         if not stored or not payload_matches(
             self._payload(stored[0]),
             self._payload(point),
-            _USER_WRITE_CAS_FIELDS,
+            USER_WRITE_FIELDS,
         ):
             raise FeedbackWriteConflict()
 
     def apply(self, event: Mapping[str, Any]) -> ApplyResult:
         normalized = self.normalize_event(event)
         user = self._user(normalized["user_id"])
+        # The durable deletion marker is the terminal outcome for late work.
+        if self._payload(user) == {"account_deleted": True} and not user.vector:
+            return ApplyResult("erased", 0)
         if "model_policy_sha256" in self._payload(user):
             raise FeedbackStateError("negotiated user model requires the ordered model-operation lane")
         # Legacy callers retain exactly one read and the existing fenced write.
@@ -1789,7 +1788,7 @@ class OrderedFeedbackConsumer:
                         reason="an earlier feedback version has not been applied",
                     )
                     return finalized
-                if result.status not in {"applied", "duplicate"}:
+                if result.status not in {"applied", "duplicate", "erased"}:
                     finalized = self._retry(
                         message_id,
                         payload,

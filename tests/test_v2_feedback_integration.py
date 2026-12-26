@@ -28,6 +28,7 @@ from embedding.vector_contract import (
     repository_point_id,
     user_point_id,
 )
+from embedding.user_profile_store import QdrantUserProfileStore
 from feedback.v2 import (
     DurableFeedbackProducer,
     OrderedFeedbackApplier,
@@ -86,6 +87,7 @@ def test_v2_api_stream_consumer_restart_qdrant_round_trip(monkeypatch):
     user_id = str(uuid.uuid4())
     repo_id = str(uuid.uuid4())
     event_id = str(uuid.uuid4())
+    late_id = str(uuid.uuid4())
     created: list[str] = []
 
     try:
@@ -220,6 +222,23 @@ def test_v2_api_stream_consumer_restart_qdrant_round_trip(monkeypatch):
         pending = redis_client.xpending(settings.stream_name, settings.consumer_group)
         assert int(pending["pending"]) == 0
         assert producer.health()["feedback_consumer_active"] is True
+
+        # Accepted before deletion, delivered after it. A durable tombstone must
+        # drain this pending event without restoring a vector or creating a DLQ item.
+        assert producer.enqueue([{
+            "event_id": late_id, "user_id": user_id, "repo_id": repo_id,
+            "feedback_version": 2, "event_type": "like", "dwell_ms": None,
+            "occurred_at": "2026-07-21T00:00:01Z",
+        }]) == (1, 0)
+        store = QdrantUserProfileStore(client=qdrant)
+        store.contract = replace(store.contract, collection_name=settings.user_collection, vector_size=2)
+        store.erase_user(user_id)
+        assert restarted_consumer.run_once() == 1
+        assert redis_client.xlen(settings.stream_name) == 0
+        assert redis_client.xlen(settings.dead_letter_stream) == 0
+        retired = store.retrieve_user(user_id)
+        assert retired.payload == {"account_deleted": True}
+        assert not retired.vector
     finally:
         try:
             redis_client.delete(
@@ -227,6 +246,8 @@ def test_v2_api_stream_consumer_restart_qdrant_round_trip(monkeypatch):
                 settings.dead_letter_stream,
                 settings.heartbeat_key,
                 f"{settings.stream_name}:accepted:{event_id}",
+                f"{settings.stream_name}:accepted:{late_id}",
+                f"{settings.stream_name}:attempts:{late_id}",
                 f"{settings.stream_name}:attempts:{event_id}",
                 f"{settings.user_lock_prefix}:{user_id}",
             )

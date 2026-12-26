@@ -78,6 +78,10 @@ USER_PROFILE_COLLECTION_CONTRACT = VectorCollectionContract(
 # feedback consumer compare the same Qdrant snapshot even when a Redis lease
 # is lost between their read and write.
 FEEDBACK_STATE_REVISION_FIELD = "feedback_state_revision"
+USER_WRITE_FIELDS = (
+    "profile_version", "job_id", "last_feedback_version", "last_feedback_event_id",
+    FEEDBACK_STATE_REVISION_FIELD, "account_deleted",
+)
 
 # Stable public names for Qdrant-only discovery channels.  Person 3 can select
 # a channel without duplicating knowledge of the underlying payload field.
