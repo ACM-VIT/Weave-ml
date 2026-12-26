@@ -452,3 +452,53 @@ def test_discovery_does_not_report_provider_failure_as_empty_success(status):
         GitHubDiscoveryEngine(SimpleNamespace(execute=fail)).discover(limit=10)
     if status == 401:
         assert calls == 1
+
+
+def test_fresh_metadata_pins_readme_through_scheduler_without_another_head_lookup():
+    import hashlib
+    from acquisition.readme_scheduler import ReadmeScheduler
+    from acquisition.repository_enricher import RepositoryEnricher
+
+    commit = "a" * 40
+    markdown = "# Example\n\nλ"
+    raw = markdown.encode()
+    oid = hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest()
+    blob = {"oid": oid, "byteSize": len(raw), "isBinary": False}
+    operations = []
+
+    class Session(_Session):
+        def close(self):
+            pass
+
+        def post(self, url, **kwargs):
+            query = kwargs["json"]["query"]
+            operation = query.split()[1].split("(")[0]
+            operations.append(operation)
+            if operation == "GetBatchMetadata":
+                data = {"repo_0": {
+                    "id": "node-42", "databaseId": 42, "nameWithOwner": "owner/sample",
+                    "description": "sample", "owner": {"login": "owner", "databaseId": 1},
+                    "defaultBranchRef": {"name": "main", "target": {"oid": commit}},
+                }}
+            elif operation == "GetReadmeManifest":
+                import re
+                paths = re.findall(r'(\w+): object\(expression: "' + commit + r':([^"]+)"', query)
+                data = {"repository": {alias: blob if path == "Readme.md" else None for alias, path in paths}}
+            elif operation == "GetReadmeBlob":
+                data = {"repository": {"object": {**blob, "text": markdown}}}
+            else:
+                raise AssertionError(operation)
+            response = _Response()
+            response.json = lambda: {"data": data}
+            return response
+
+    def client():
+        return GitHubGraphQLClient(token="ghp_readme_ref", session=Session("ghp_readme_ref", "public_repo"))
+
+    with ReadmeScheduler(client, 1) as scheduler:
+        enricher = RepositoryEnricher(graphql_client=client(), metadata_projection="delivery", readme_scheduler=scheduler)
+        result, = enricher.get_repositories_batch(["owner/sample"])
+    assert operations == ["GetBatchMetadata", "GetReadmeManifest", "GetReadmeBlob"]
+    assert result.readme.source_path == "Readme.md"
+    assert result.readme.raw_markdown == markdown
+    assert commit in result.readme.base_url

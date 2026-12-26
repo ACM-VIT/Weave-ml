@@ -265,6 +265,21 @@ def _git_oid(value: Any) -> str | None:
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class ReadmeRef:
+    repository_id: str
+    branch: str
+    commit_oid: str
+
+    @classmethod
+    def from_metadata(cls, data: dict[str, Any]) -> ReadmeRef | None:
+        branch = data.get("defaultBranchRef") or {}
+        oid = _git_oid((branch.get("target") or {}).get("oid"))
+        if oid and isinstance(data.get("id"), str) and data["id"] and isinstance(branch.get("name"), str) and branch["name"]:
+            return cls(data["id"], branch["name"], oid)
+        return None
+
+
 class GitHubGraphQLClient:
     def __init__(
         self,
@@ -489,8 +504,8 @@ class GitHubGraphQLClient:
             raise GitHubClientError("README candidates failed; retry acquisition")
         return repo
 
-    def get_readme(self, owner: str, name: str) -> FetchedReadme:
-        """Revalidate HEAD, then reuse only immutable, authorization-scoped blobs."""
+    def get_readme(self, owner: str, name: str, ref: ReadmeRef | None = None) -> FetchedReadme:
+        """Use this acquisition’s fresh metadata or resolve HEAD, then read immutable blobs."""
         existing = getattr(self._retry_local, "budget", None)
         budget = existing or GitHubRequestBudget(
             deadline=self.deadline, defer_retries=False,
@@ -518,7 +533,10 @@ class GitHubGraphQLClient:
                 # Keep the public-only permission check at this job boundary
                 # too, so an early README cache return cannot bypass it.
                 self._verify_public_repository_scope(current_scope, budget)
-                result = self._get_readme_cached(owner, name, budget)
+                if ref is not None:
+                    result = self._readme_at_commit(owner, name, budget, ref.repository_id, ref.branch, ref.commit_oid)
+                else:
+                    result = self._get_readme_cached(owner, name, budget)
                 budget.check()
                 if budget.authorization_scope != self._authorization_key():
                     raise GitHubClientError("GitHub authorization changed during README acquisition", category="authorization")
@@ -529,8 +547,6 @@ class GitHubGraphQLClient:
                 budget.finish()
 
     def _get_readme_cached(self, owner: str, name: str, budget: GitHubRequestBudget) -> FetchedReadme:
-        from .readme_cache import README_BLOB_CACHE, README_MANIFEST_CACHE
-
         response = self.execute(GET_README_REF_QUERY, {"owner": owner, "name": name})
         data = response.get("data") if isinstance(response, dict) else None
         repo = data.get("repository") if isinstance(data, dict) else None
@@ -550,7 +566,15 @@ class GitHubGraphQLClient:
         if not commit_oid:
             # Null/failed ref resolution alone is not proof of missing README.
             return self._get_readme_legacy(owner, name)
-        repository = (repo.get("id"), f"{owner}/{name}".casefold())
+        return self._readme_at_commit(owner, name, budget, repo.get("id"), branch_name, commit_oid)
+
+    def _readme_at_commit(
+        self, owner: str, name: str, budget: GitHubRequestBudget,
+        repository_id: str | None, branch_name: str | None, commit_oid: str,
+    ) -> FetchedReadme:
+        from .readme_cache import README_BLOB_CACHE, README_MANIFEST_CACHE
+
+        repository = (repository_id, f"{owner}/{name}".casefold())
         scope = self.coordination_key
         # Arbitrary session.auth implementations may mutate credentials in
         # place. Their effective access identity cannot be proven from object

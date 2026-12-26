@@ -13,7 +13,7 @@ import logging
 import threading
 import time
 
-from .github_graphql_client import FetchedReadme, GitHubGraphQLClient
+from .github_graphql_client import FetchedReadme, GitHubGraphQLClient, ReadmeRef
 from .github_rate_limit import GitHubRequestBudget, GitHubRetryLater
 
 
@@ -23,6 +23,7 @@ class _ReadmeJob:
     name: str
     future: Future[FetchedReadme]
     budget: GitHubRequestBudget
+    ref: ReadmeRef | None = None
     started: bool = False
     active: bool = False
 
@@ -87,7 +88,7 @@ class ReadmeScheduler:
         client = self._local.client
         retry_scope = getattr(client, "retry_scope", None)
         with retry_scope(job.budget) if callable(retry_scope) else nullcontext():
-            return client.get_readme(job.owner, job.name)
+            return client.get_readme(job.owner, job.name, job.ref)
 
     def _finished(self, future: Future[FetchedReadme]) -> None:
         with self._condition:
@@ -161,7 +162,7 @@ class ReadmeScheduler:
                     delay = min(delay, max(0.001, self._pending[0][0] - time.monotonic()))
                 self._condition.wait(delay)
 
-    def submit(self, owner: str, name: str) -> Future[FetchedReadme]:
+    def submit(self, owner: str, name: str, ref: ReadmeRef | None = None) -> Future[FetchedReadme]:
         while not self._slots.acquire(timeout=0.05):
             if self.cancelled:
                 raise CancelledError("README enrichment cancelled")
@@ -172,7 +173,7 @@ class ReadmeScheduler:
                     raise CancelledError("README enrichment cancelled")
                 job = _ReadmeJob(owner, name, future, GitHubRequestBudget(
                     deadline=self.deadline, cancelled=lambda: self.cancelled,
-                ))
+                ), ref=ref)
                 self._futures.add(future)
                 self._jobs[future] = job
                 if self._active < self.workers:
@@ -189,7 +190,7 @@ class ReadmeScheduler:
             raise
         return future
 
-    def ordered(self, repositories: Iterable[tuple[str, str]]) -> Iterator[Future[FetchedReadme]]:
+    def ordered(self, repositories: Iterable[tuple[str, str, ReadmeRef | None]]) -> Iterator[Future[FetchedReadme]]:
         """Keep a small rolling window while yielding in repository order."""
         source = iter(repositories)
         pending: deque[Future[FetchedReadme]] = deque()

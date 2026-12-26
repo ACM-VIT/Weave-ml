@@ -13,6 +13,7 @@ import logging
 
 from .github_graphql_client import (
     FetchedReadme,
+    ReadmeRef,
     GitHubGraphQLClient,
     GitHubGraphQLClientError,
     build_readme_base_url,
@@ -41,6 +42,7 @@ class EnrichmentResult:
     languages: dict[str, int]
     warnings: list[str] = field(default_factory=list)
     failure_disposition: str = "retryable"
+    readme_ref: ReadmeRef | None = None
 
 
 class EnrichmentBatch(list[EnrichmentResult]):
@@ -231,6 +233,7 @@ class RepositoryEnricher:
                         readme_text=None,  # fetched in Pass 2
                     )
                     if result:
+                        result.readme_ref = ReadmeRef.from_metadata(data)
                         results.append(result)
                 except Exception as exc:
                     logger.warning("Failed to process metadata for %s: %s", full_name, exc)
@@ -242,7 +245,7 @@ class RepositoryEnricher:
         }
         enriched = EnrichmentBatch(failures=metadata_failures)
         readme_futures = (
-            self.readme_scheduler.ordered(owner_name_map[result.repo_id] for result in results)
+            self.readme_scheduler.ordered((*owner_name_map[r.repo_id], r.readme_ref) for r in results)
             if self.readme_scheduler is not None else None
         )
         for result in results:
@@ -254,7 +257,7 @@ class RepositoryEnricher:
                     readme_text = (
                         next(readme_futures).result()
                         if readme_futures is not None
-                        else self.graphql_client.get_readme(owner, name)
+                        else self.graphql_client.get_readme(owner, name, result.readme_ref)
                     )
                 except CancelledError:
                     raise
