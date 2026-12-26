@@ -24,6 +24,7 @@ from embedding.vector_contract import (
     repository_payload_defaults,
 )
 from inference.feed_assembly import FeedAssemblySystem
+from inference.scoring_runtime import CaptureOptions
 from retrieval.discovery_cache import DiscoveryRevision, SharedDiscoveryCache
 from retrieval.v2_retriever import (
     QdrantV2Retriever,
@@ -347,6 +348,43 @@ def test_history_exclusions_do_not_exhaust_a_bounded_candidate_pool(
         candidates = retriever.ranker.calls[0][2]
         assert 45 <= len(candidates) <= 150
         assert not {candidate["id"] for candidate in candidates} & set(excluded)
+
+
+def test_required_heavy_exhaustion_needs_a_healthy_fully_excluded_catalog(local_recommendation_corpus):
+    corpus = local_recommendation_corpus
+    corpus.client.delete(corpus.repository_collection, points_selector=corpus.repo_ids[48:])
+    retriever = _corpus_retriever(corpus, heavy=True)
+    retriever.minimum_eligible_repositories = 48
+    first = retriever.recommend_batch(corpus.user_id, 45, [])
+    seen = [item.repo_id for item in first.items]
+    last = retriever.recommend_batch(corpus.user_id, 45, seen)
+    assert len(first.items) == 45 and len(last.items) == 3
+    seen.extend(item.repo_id for item in last.items)
+
+    end = retriever.recommend_batch(corpus.user_id, 45, seen)
+    assert end.items == [] and end.embedding_version == "none"
+    assert end.heavy_ranker_selected and not end.ranker_applied
+    assert end.served_ranker == "heavy" and end.fallback_code is None
+    assert len(retriever.ranker.calls) == 2
+    assert retriever._ranking_counter_snapshot()["hybrid_served"] == 0
+
+    with pytest.raises(RetrievalDependencyError):
+        retriever.recommend_batch(corpus.user_id, 45, seen, scoring_capture=CaptureOptions("1", "a" * 40))
+    with patch.object(corpus.client, "query_points", side_effect=TimeoutError):
+        with pytest.raises(RetrievalDependencyError):
+            retriever.recommend_batch(corpus.user_id, 45, seen)
+    # A rejected unseen row is not proof of exhaustion, even when the number
+    # of exclusions happens to match the size of the eligible index.
+    corpus.client.set_payload(corpus.repository_collection, {"doc_quality": "invalid"}, [seen[-1]])
+    with pytest.raises(RetrievalDependencyError):
+        retriever.recommend_batch(corpus.user_id, 45, [*seen[:-1], corpus.repo_ids[-1]])
+    corpus.client.delete(corpus.repository_collection, points_selector=seen[:1])
+    with pytest.raises(RetrievalDependencyError):
+        retriever.recommend_batch(corpus.user_id, 45, seen)
+    retriever.minimum_eligible_repositories = 0
+    corpus.client.delete(corpus.repository_collection, points_selector=seen[1:])
+    with pytest.raises(RetrievalDependencyError):
+        retriever.recommend_batch(corpus.user_id, 45, seen)
 
 
 def test_discovery_only_applies_history_exclusions_before_channel_limits(

@@ -56,7 +56,7 @@ from retrieval.candidate_vectors import InlineCandidateSnapshots
 from retrieval.config import DISCOVERY_LIMIT, TOTAL_CANDIDATE_POOL
 from retrieval.discovery_cache import DiscoveryRevision, PoolLease, SharedDiscoveryCache
 from retrieval.metrics import record_candidate_read
-from retrieval.runtime import RetrievalWork, validate_retrieval_runtime
+from retrieval.runtime import RetrievalWork, run_retrieval_io, validate_retrieval_runtime
 from retrieval.social_candidates import (
     SocialCandidate, SocialPolicy, lookup_social_ids, select_social_candidates,
 )
@@ -1536,6 +1536,31 @@ class QdrantV2Retriever:
         )
         return score, source
 
+    def _catalog_exhausted(self, excluded: set[str], budget: _CandidateReadBudget) -> bool:
+        # Neither ANN nor ordered discovery can prove that every eligible ID
+        # was seen. Check one complete, ID-only page, within the same budget.
+        minimum = max(1, self.minimum_eligible_repositories)
+        if len(excluded) < minimum:
+            return False
+        limit = budget.reserve(len(excluded))
+        if limit < minimum:
+            return False
+        try:
+            points, next_offset = run_retrieval_io("semantic", lambda: self.client.scroll(
+                collection_name=self.repository_collection,
+                scroll_filter=self._eligible_filter(),
+                limit=limit,
+                with_payload=False,
+                with_vectors=False,
+                **qdrant_timeout(self.qdrant_timeout_seconds),
+            ))
+        except CooperativeDeadlineExceeded:
+            raise
+        except Exception as exc:
+            raise RetrievalDependencyError("Cannot confirm catalog exhaustion") from exc
+        ids = _read_point_ids(points)
+        return next_offset is None and minimum <= len(ids) == len(points) and ids <= excluded
+
     def _heavy_rank(
         self,
         *,
@@ -2080,6 +2105,22 @@ class QdrantV2Retriever:
                     ranked=hybrid_ranked, metadata=metadata, vectors=vectors,
                 )
         if self.heavy_ranker_required and heavy_ranked is None:
+            if (
+                fallback_code == "NO_ELIGIBLE_CANDIDATES" and scoring_capture is None
+                and not candidates
+                and all(not f.cancelled() and f.exception() is None for f in work.futures)
+                and self._catalog_exhausted(excluded, budget)
+            ):
+                from feedback.model_serving import input_identity
+                self._record_ranking_result(
+                    heavy_selected=True, ranker_applied=False, fallback_code=None, served=False,
+                )
+                return RecommendationBatch(
+                    items=[], model_version=self.model_version, embedding_version="none",
+                    served_ranker="heavy", heavy_ranker_selected=True, ranker_applied=False,
+                    retrieval_mode=retrieval_mode,
+                    model_context=None if effective_input is None else input_identity(effective_input),
+                )
             self._record_ranking_result(
                 heavy_selected=heavy_selected,
                 ranker_applied=False,
