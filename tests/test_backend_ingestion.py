@@ -645,3 +645,20 @@ def test_empty_default_branch_and_watchers_do_not_fabricate_stars_or_commits():
     assert observed["owner_kind"] == "organization"
     assert observed["readme_to_codebase_ratio"] == round(populated.readme.readme_length / 1000000, 8)
     assert not {"delta_3d", "delta_7d", "delta_30d"}.intersection(observed)
+
+
+def test_large_import_retains_rejection_cooldowns_across_restart(tmp_path):
+    from acquisition.checkpoint import CorpusCheckpoint
+
+    path = tmp_path / "resume.json"
+    checkpoint = CorpusCheckpoint(path)
+    with checkpoint.session():
+        for i in range(1001):
+            checkpoint.record_rejection(f"Team/p{i}", ["no README"])
+        checkpoint.add_pending_persistence(["Team/retry"])
+        checkpoint.save()
+    resumed = CorpusCheckpoint(path)
+    assert len(resumed.excluded_names()) == 1002
+    resumed.clear_rejection("TEAM/P0")
+    assert len(resumed.excluded_names()) == 1001
+    assert resumed.pending_persistence == ["Team/retry"]

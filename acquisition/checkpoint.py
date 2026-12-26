@@ -73,6 +73,12 @@ class CorpusCheckpoint:
         defaults = self._empty()
         defaults.update(loaded)
         self._validate(defaults)
+        # Cooldowns are keyed by the same case-insensitive identity as discovery.
+        # Keep all retry queues and their original spelling intact.
+        rejected = {repository_identity_key(name): record for name, record in defaults["rejected"].items()}
+        if len(rejected) != len(defaults["rejected"]):
+            raise ValueError("Duplicate repository identities in rejection history")
+        defaults["rejected"] = rejected
         if loaded["version"] == 1:
             defaults["legacy_pending_index"] = self._normalized_unique([
                 *defaults["legacy_pending_index"], *defaults["pending_index"],
@@ -296,26 +302,22 @@ class CorpusCheckpoint:
                 self.data["failures"].pop(existing, None)
 
     def record_rejection(self, repository: str, reasons: list[str]) -> None:
-        name = normalize_repository_name(repository) or str(repository)
-        exists = repository_identity_key(name) in {repository_identity_key(value) for value in self.data["rejected"]}
-        self.prune_history(reserve=0 if exists else 1)
-        if (
-            repository_identity_key(name) not in {repository_identity_key(value) for value in self.data["rejected"]}
-            and len(self.data["rejected"]) >= self.policy.max_history_entries
-        ):
-            raise RuntimeError("Acquisition rejection history capacity exhausted")
-        self.clear_rejection(name)
-        self.data["rejected"][name] = {
+        key = repository_identity_key(repository)
+        if not key:
+            raise ValueError("Invalid rejected repository identity")
+        records = self.data["rejected"]
+        if key not in records and len(records) >= self.policy.max_history_entries:
+            self.prune_history(reserve=1)
+            if len(records) >= self.policy.max_history_entries:
+                raise RuntimeError("Acquisition rejection history capacity exhausted")
+        records[key] = {
             "reasons": [str(reason)[:300] for reason in reasons[:10]],
             "timestamp": self._now(),
             "policy_version": self.policy.version,
         }
 
     def clear_rejection(self, repository: str) -> None:
-        key = repository_identity_key(repository)
-        for existing in list(self.data["rejected"]):
-            if repository_identity_key(existing) == key:
-                self.data["rejected"].pop(existing, None)
+        self.data["rejected"].pop(repository_identity_key(repository), None)
 
     def record_run(self, report: dict[str, Any]) -> None:
         self.data["last_run"] = {**report, "completed_at": self._now()}

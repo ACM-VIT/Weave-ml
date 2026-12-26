@@ -15,7 +15,7 @@ class CheckpointPolicy:
     retry_base_seconds: int = 60
     retry_max_seconds: int = 3600
     max_active_entries: int = 10_000
-    max_history_entries: int = 1_000
+    max_history_entries: int = 10_000
     max_checkpoint_bytes: int = 8 * 1024 * 1024
 
     def __post_init__(self):
