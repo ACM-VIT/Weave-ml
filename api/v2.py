@@ -1515,7 +1515,7 @@ def _erase_profile_job(request: ProfileErasureJob) -> ProfileErasureResponse:
 async def erase_profile(request: ProfileErasureJob, http_request: Request):
     """Remove one retired account's profile and permanently fence its UUID."""
     try:
-        return await run_onboarding_job(_erase_profile_job, request)
+        return await run_onboarding_job(_erase_profile_job, request, operation="profile_erasure")
     except (EmbeddingCapacityError, EmbeddingDeadlineExceeded) as exc:
         raise HTTPException(status_code=503, detail="Profile erasure capacity unavailable.",
                             headers={"Retry-After": "2"}) from exc

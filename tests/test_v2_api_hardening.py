@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 from api import main as api_main
 from api.contracts import OnboardingJob, RepositoryRefreshJob
+from api.metrics import render_prometheus, reset_metrics_for_tests
 from api.v2 import _onboard_user_job, _repository_job_lock_settings
 from embedding import runtime as embedding_runtime
 from embedding.runtime import EmbeddingDeadlineExceeded
@@ -138,8 +139,12 @@ def test_profile_erasure_needs_separate_authority_and_blocks_replayed_onboarding
             conflict = client.post(path, headers=headers, json=request)
             assert conflict.status_code == 503
             assert conflict.json()["retryable"] is True
+        reset_metrics_for_tests()
         response = client.post(path, headers=headers, json=request)
         assert response.status_code == 200, response.text
+        metrics = render_prometheus({}).splitlines()
+        assert 'ml_api_requests_total{method="POST",route="/api/v2/users/erase",status_class="2xx"} 1' in metrics
+        assert 'ml_stage_duration_seconds_count{operation="profile_erasure",stage="service",outcome="ok"} 1' in metrics
         assert response.json() == {"erased": True, "job_id": str(job.job_id), "user_id": str(job.user_id)}
         store.erase_user.assert_called_once_with(str(job.user_id))
         with pytest.raises(HTTPException) as denied:
