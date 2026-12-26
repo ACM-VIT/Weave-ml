@@ -80,32 +80,20 @@ def run_acquisition_detailed(
     from acquisition.github_discovery import GitHubDiscoveryEngine, DiscoveryConfig
 
     client   = GitHubGraphQLClient(token=token, deadline=deadline, cancel_event=cancel_event)
-    # Fetch a larger buffer of candidate repositories to account for filtering duplicates
-    discovery_limit = limit + 50 if existing_repos else limit + 20
-    config   = DiscoveryConfig(total_limit=discovery_limit)
-    discovery = GitHubDiscoveryEngine(client, config=config)
-
-    # ── Step 1: Discovery ─────────────────────────────────────────────────────
-    logger.info("Discovering repositories …")
-    discovered = discovery.discover(limit=discovery_limit)
-    logger.info("Discovered %d candidate repos", len(discovered))
-
-    unique_discovered, duplicates_removed = deduplicate_candidates(discovered)
-    existing_keys = {repository_identity_key(name) for name in (existing_repos or set())}
-    new_candidates = [
-        candidate
-        for candidate in unique_discovered
-        if repository_identity_key(repository_name_from_candidate(candidate)) not in existing_keys
-    ]
-    targets = new_candidates[:limit]
-    skipped_existing = len(unique_discovered) - len(new_candidates)
+    # Apply exclusions while filling the requested bands. Slicing a larger
+    # band-ordered list here used to discard the entire emerging band.
+    discovery = GitHubDiscoveryEngine(client, config=DiscoveryConfig(total_limit=limit))
+    discovered = discovery.discover(limit=limit, existing_repos=existing_repos)
+    targets, duplicates_removed = deduplicate_candidates(discovered)
+    skipped_existing = discovery.skipped_existing
+    discovered_count = len(discovered) + skipped_existing
     logger.info(
         "Discovery audit: %d raw, %d duplicate/invalid, %d existing, %d selected.",
-        len(discovered), duplicates_removed, skipped_existing, len(targets),
+        discovered_count, duplicates_removed, skipped_existing, len(targets),
     )
 
     if on_discovery is not None:
-        on_discovery(AcquisitionRunResult(discovered_count=len(discovered),
+        on_discovery(AcquisitionRunResult(discovered_count=discovered_count,
             skipped_existing_count=skipped_existing, duplicates_removed=duplicates_removed))
     if on_targets is not None:
         # Persist only lightweight retry identities before admitting source work.
@@ -121,7 +109,7 @@ def run_acquisition_detailed(
         cancel_event=cancel_event,
         on_batch=on_batch,
     )
-    enriched.discovered_count = len(discovered)
+    enriched.discovered_count = discovered_count
     enriched.skipped_existing_count = skipped_existing
     enriched.duplicates_removed = duplicates_removed
     if on_batch is None:

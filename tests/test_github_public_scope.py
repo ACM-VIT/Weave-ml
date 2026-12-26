@@ -418,3 +418,37 @@ def test_repository_discovery_qualifies_every_search_as_public():
 
     assert all("is:public" in query for query in queries)
     assert all("is:private" not in query for query in queries)
+
+
+def test_discovery_preserves_band_mix_after_excluding_known_projects():
+    from collections import Counter
+
+    calls = 0
+    def search(query, variables):
+        nonlocal calls
+        calls += 1
+        nodes = [{"nameWithOwner": "KNOWN/repo"}] + [
+            {"nameWithOwner": f"owner/p{calls}-{i}"} for i in range(variables["first"] - 1)
+        ]
+        return {"data": {"search": {"nodes": nodes, "pageInfo": {"hasNextPage": True}}}}
+
+    engine = GitHubDiscoveryEngine(SimpleNamespace(execute=search), config=DiscoveryConfig(random_seed=7))
+    projects = engine.discover(limit=150, existing_repos={"known/repo"})
+    assert all(p["full_name"] != "KNOWN/repo" for p in projects)
+    assert Counter(p["_discovery_band"] for p in projects) == {
+        "high_star": 60, "recently_active": 45, "mid_sized": 30, "emerging": 15,
+    }
+
+
+@pytest.mark.parametrize("status", [401, 503])
+def test_discovery_does_not_report_provider_failure_as_empty_success(status):
+    calls = 0
+    def fail(*args):
+        nonlocal calls
+        calls += 1
+        raise GitHubClientError("unavailable", category="http", status_code=status)
+
+    with pytest.raises(GitHubClientError):
+        GitHubDiscoveryEngine(SimpleNamespace(execute=fail)).discover(limit=10)
+    if status == 401:
+        assert calls == 1

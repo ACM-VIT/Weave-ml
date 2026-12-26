@@ -5,13 +5,13 @@ from __future__ import annotations
 import logging
 import random
 from dataclasses import dataclass
-from concurrent.futures import CancelledError
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .github_graphql_client import GitHubGraphQLClient, GitHubGraphQLClientError
 from .graphql_queries import SEARCH_REPOSITORIES_QUERY
 from .identity import repository_identity_key
+from .models import github_failure_disposition
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +66,7 @@ class GitHubDiscoveryEngine:
         self.client = client
         self.config = config or DiscoveryConfig()
         self.random = random.Random(self.config.random_seed)
+        self.skipped_existing = 0
 
     def _search_graphql(self, query_str: str, per_page: int) -> list[dict[str, Any]]:
         """Fetch bounded pages; retain usable partial nodes without advancing."""
@@ -82,7 +83,7 @@ class GitHubDiscoveryEngine:
                     {"query": query_str, "first": per_page, "after": after},
                 )
             except GitHubGraphQLClientError as exc:
-                if not repos:
+                if not repos or github_failure_disposition(exc) == "configuration":
                     raise
                 logger.warning(
                     "Discovery page failed (category=%s status=%s); retaining completed pages without advancing",
@@ -120,12 +121,19 @@ class GitHubDiscoveryEngine:
             after = cursor
         return repos
 
-    def discover(self, *, limit: int | None = None) -> list[dict[str, Any]]:
+    def discover(
+        self, *, limit: int | None = None, existing_repos: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
         target = self.config.total_limit if limit is None else limit
         if isinstance(target, bool) or not isinstance(target, int) or target < 0:
             raise ValueError("Discovery target must be a non-negative integer")
         allocations = self._allocations(target)
         discovered: dict[str, dict[str, Any]] = {}
+        existing = {repository_identity_key(name) for name in (existing_repos or ())}
+        skipped: set[str] = set()
+        self.skipped_existing = 0
+        successful_queries = 0
+        last_error = None
         accepted_counts = dict.fromkeys(allocations, 0)
 
         category_cycle = list(DISCOVERY_CATEGORIES.items())
@@ -151,10 +159,12 @@ class GitHubDiscoveryEngine:
                 per_page = min(self.config.per_query, max(per_category * 2, 10))
                 try:
                     repos = self._search_graphql(query, per_page)
-                except (CancelledError, TimeoutError):
-                    raise
-                except Exception as exc:
-                    logger.warning(f"Discovery query failed for {category}/{band}: {exc}")
+                    successful_queries += 1
+                except GitHubGraphQLClientError as exc:
+                    if github_failure_disposition(exc) == "configuration":
+                        raise
+                    last_error = exc
+                    logger.warning("Discovery failed for %s/%s: %s", category, band, exc.safe_diagnostic)
                     continue
                 for repo in repos:
                     if len(discovered) >= target or accepted_counts[band] >= band_limit:
@@ -162,11 +172,17 @@ class GitHubDiscoveryEngine:
                     identity = repository_identity_key(repo.get("full_name"))
                     if not identity or identity in discovered:
                         continue
+                    if identity in existing:
+                        skipped.add(identity)
+                        continue
                     repo["_discovery_category"] = category
                     repo["_discovery_band"] = band
                     discovered[identity] = repo
                     accepted_counts[band] += 1
 
+        if not successful_queries and last_error is not None:
+            raise last_error
+        self.skipped_existing = len(skipped)
         return list(discovered.values())
 
     @staticmethod
