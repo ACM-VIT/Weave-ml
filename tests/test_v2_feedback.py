@@ -1,3 +1,4 @@
+import json
 import threading
 import uuid
 from types import SimpleNamespace
@@ -129,7 +130,9 @@ def test_feedback_skips_duplicate_and_holds_version_gap():
     assert gap_client.upserts == []
 
 
-def test_full_dimension_reactions_fit_and_replace_legacy_adjustments_exactly():
+def test_full_dimension_reactions_fit_and_replace_legacy_adjustments_exactly(tmp_path):
+    from scripts.expand_feedback_reactions import expand_export
+
     user_id, repo_id = str(uuid.uuid4()), str(uuid.uuid4())
     client = FakeQdrant(user_id, repo_id)
     applier = OrderedFeedbackApplier(client)
@@ -138,6 +141,7 @@ def test_full_dimension_reactions_fit_and_replace_legacy_adjustments_exactly():
     vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
     old_delta = np.array(vector_delta(vectors[0], vectors[1], 0.15))
     original = SimpleNamespace(id=user_id, vector=vectors[0].tolist(), payload={
+        "user_id": user_id,
         LATENT_KEY: (vectors[0] + old_delta).tolist(),
         ADJUSTMENTS_KEY: {repo_id: {"reaction": {"action": "like", "delta": old_delta.tolist()}}},
     })
@@ -145,6 +149,22 @@ def test_full_dimension_reactions_fit_and_replace_legacy_adjustments_exactly():
     for version in range(1, 256):
         _, user = applier.prepare(event(user_id, str(uuid.uuid4()), version, "dislike"),
             user=user, repository_vector=lambda *_: vectors[version])
+        if version == 1:
+            small = user
+    source, target = tmp_path / "points.jsonl", tmp_path / "expanded.jsonl"
+    source.write_text(small.model_dump_json() + "\n")
+    expand_export(source, target, 1)
+    expanded = json.loads(target.read_text())
+    assert expanded["payload"][ADJUSTMENTS_KEY][repo_id]["reaction"] == original.payload[ADJUSTMENTS_KEY][repo_id]["reaction"]
+    assert expanded["vector"] == small.vector
+    assert expanded["payload"]["last_feedback_version"] == 1
+    # A single oversized profile must block the whole export, including the valid prefix.
+    another = str(uuid.uuid4())
+    large = user.model_copy(update={"id": another, "payload": {**user.payload, "user_id": another}})
+    source.write_text(small.model_dump_json() + "\n" + large.model_dump_json())
+    with pytest.raises(ValueError, match="byte limit"):
+        expand_export(source, tmp_path / "partial", 2)
+    assert not (tmp_path / "partial").exists()
     assert original.payload[ADJUSTMENTS_KEY][repo_id]["reaction"]["delta"] == old_delta.tolist()
     replacement = event(user_id, repo_id, 256, "dislike")
     _, updated = applier.prepare(replacement, user=user, repository_vector=lambda *_: vectors[-1])
