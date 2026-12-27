@@ -113,6 +113,26 @@ def test_repository_record_keeps_source_and_backend_identity_fields_separate():
     )
 
 
+def test_corpus_isolates_unsupported_readme_sources_before_batch_delivery():
+    from main import filter_enriched
+
+    def pinned(length, markdown):
+        source = _source(readme=markdown)
+        source.payload["readme_length"] = len(markdown)
+        source.readme.source_commit = "a" * length
+        source.readme.base_url = f"https://raw.githubusercontent.com/owner/repo/{source.readme.source_commit}/"
+        return source
+
+    valid = pinned(40, "x" * 200)
+    unsupported = pinned(64, "x" * 200)
+    nul = pinned(40, "x" * 200 + "\0")
+    oversized = pinned(40, "🎯" * 500_001)
+    accepted, dropped = filter_enriched([valid, unsupported, nul, oversized])
+    assert accepted == [valid]
+    assert [row for row, _ in dropped] == [unsupported, nul, oversized]
+    assert repository_upsert_record(accepted[0])["readme_base_url"] == valid.readme.base_url
+
+
 def test_repository_record_normalizes_confirmed_readme_absence_to_null():
     source = _source(readme="")
 
