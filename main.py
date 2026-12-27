@@ -88,12 +88,15 @@ def filter_enriched(
         if "\x00" in markdown:
             reasons.append("README contains a NUL character unsupported by PostgreSQL")
         # Express checks JavaScript string length in UTF-16 code units.
+        description = payload.get("description") or ""
+        if len(description) > 5_000 and len(description.encode("utf-16-le")) > 20_000:
+            reasons.append("description exceeds the backend limit of 10,000 UTF-16 units")
         if len(markdown) > 500_000 and len(markdown.encode("utf-16-le")) > 2_000_000:
             reasons.append("README exceeds the backend limit of 1,000,000 UTF-16 units")
 
         if not any(
             (
-                bool((payload.get("description") or "").strip()),
+                bool(description.strip()),
                 bool(payload.get("languages")),
                 bool(payload.get("topics")),
             )

@@ -113,7 +113,7 @@ def test_repository_record_keeps_source_and_backend_identity_fields_separate():
     )
 
 
-def test_corpus_isolates_unsupported_readme_sources_before_batch_delivery():
+def test_corpus_isolates_unsupported_sources_before_batch_delivery():
     from main import filter_enriched
 
     def pinned(length, markdown):
@@ -124,12 +124,15 @@ def test_corpus_isolates_unsupported_readme_sources_before_batch_delivery():
         return source
 
     valid = pinned(40, "x" * 200)
+    valid.payload["description"] = "🎯" * 5_000
+    long_description = pinned(40, "x" * 200)
+    long_description.payload["description"] = valid.payload["description"] + "x"
     unsupported = pinned(64, "x" * 200)
     nul = pinned(40, "x" * 200 + "\0")
     oversized = pinned(40, "🎯" * 500_001)
-    accepted, dropped = filter_enriched([valid, unsupported, nul, oversized])
+    accepted, dropped = filter_enriched([valid, unsupported, nul, oversized, long_description])
     assert accepted == [valid]
-    assert [row for row, _ in dropped] == [unsupported, nul, oversized]
+    assert [row for row, _ in dropped] == [unsupported, nul, oversized, long_description]
     assert repository_upsert_record(accepted[0])["readme_base_url"] == valid.readme.base_url
 
 
