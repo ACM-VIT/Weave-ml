@@ -38,6 +38,7 @@ from config import (
     REPOSITORY_EMBEDDING_MODEL,
     REPOSITORY_EMBEDDING_VERSION,
     REPOSITORY_FEATURE_SPEC_VERSION,
+    embedding_model_names,
 )
 from embedding.vector_contract import (
     REPOSITORY_DISCOVERY_CHANNELS,
@@ -312,6 +313,7 @@ class QdrantV2Retriever:
         self.hybrid_model_version = os.getenv("ML_MODEL_VERSION", "qdrant-hybrid-v2")
         self.embedding_version = REPOSITORY_EMBEDDING_VERSION
         self.embedding_model = REPOSITORY_EMBEDDING_MODEL
+        self.embedding_model_names = embedding_model_names(self.embedding_model)
         self.embedding_model_revision = os.getenv(
             "EMBEDDING_MODEL_REVISION", EMBEDDING_MODEL_REVISION
         ).strip()
@@ -672,7 +674,7 @@ class QdrantV2Retriever:
             ),
             models.FieldCondition(
                 key="embedding_model",
-                match=models.MatchValue(value=self.embedding_model),
+                match=models.MatchAny(any=list(self.embedding_model_names)),
             ),
             models.FieldCondition(
                 key="embedding_version",
@@ -682,7 +684,7 @@ class QdrantV2Retriever:
             ),
             models.FieldCondition(
                 key="model_version",
-                match=models.MatchValue(value=self.embedding_model),
+                match=models.MatchAny(any=list(self.embedding_model_names)),
             ),
             models.FieldCondition(
                 key="feature_spec_version",
@@ -750,7 +752,7 @@ class QdrantV2Retriever:
                 raise ValueError("content version is below the serving minimum")
             if int(payload.get("embedding_dim", 0)) != self.embedding_dim:
                 raise ValueError("embedding dimension is incompatible")
-            if str(payload.get("embedding_model")) != self.embedding_model:
+            if payload.get("embedding_model") not in self.embedding_model_names:
                 raise ValueError("embedding model is incompatible")
             if revision is None and self.allow_missing_embedding_revision:
                 pass
@@ -759,7 +761,7 @@ class QdrantV2Retriever:
             embedding_version = str(payload.get("embedding_version") or "")
             if embedding_version not in self.compatible_embedding_versions:
                 raise ValueError("embedding version is incompatible")
-            if str(payload.get("model_version")) != self.embedding_model:
+            if payload.get("model_version") not in self.embedding_model_names:
                 raise ValueError("repository model version is incompatible")
 
             if (
@@ -853,7 +855,7 @@ class QdrantV2Retriever:
             if payload_dim is not None and int(payload_dim) != self.embedding_dim:
                 raise ValueError("user profile embedding dimension is incompatible")
             payload_model = payload.get("embedding_model")
-            if payload_model is not None and str(payload_model) != self.embedding_model:
+            if payload_model is not None and payload_model not in self.embedding_model_names:
                 raise ValueError("user profile embedding model is incompatible")
             payload_revision = payload.get("embedding_model_revision")
             if (

@@ -31,7 +31,16 @@ from config import (
     REPOSITORY_EMBEDDING_VERSION,
     REPOSITORY_FEATURE_SPEC_VERSION,
     USER_PROFILES_COLLECTION_NAME,
+    embedding_model_names,
 )
+
+
+def compatible_profile_encoder(payload: Mapping[str, Any], model: str, revision: str) -> bool:
+    """Legacy profiles can omit metadata, but never reinterpret an explicit mismatch."""
+    return (
+        payload.get("embedding_model", model) in embedding_model_names(model)
+        and payload.get("embedding_model_revision", revision) == revision
+    )
 
 
 @dataclass(frozen=True, slots=True)

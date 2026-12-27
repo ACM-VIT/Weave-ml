@@ -25,6 +25,7 @@ from embedding.vector_contract import (
     FEEDBACK_STATE_REVISION_FIELD,
     USER_PROFILE_COLLECTION_CONTRACT,
     canonical_backend_uuid,
+    compatible_profile_encoder,
     validate_embedding_vector,
 )
 from utils.deadline import check_deadline
@@ -307,6 +308,8 @@ class UserOnboardingPipeline:
 
         stored_vector = normalized
         if existing and _has_feedback_state(existing_payload):
+            if not compatible_profile_encoder(existing_payload, self.model_name, EMBEDDING_MODEL_REVISION):
+                raise ValueError("stored feedback has an incompatible profile encoder")
             stored_vector = _stored_vector(existing)
             for key in existing_payload:
                 if _is_feedback_payload_key(key):

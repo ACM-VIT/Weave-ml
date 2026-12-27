@@ -1071,10 +1071,10 @@ def test_v2_filters_eligibility_before_limits_and_uses_ordered_discovery():
         == REPOSITORY_SERVING_ELIGIBILITY_VERSION
     )
     assert semantic_conditions["content_version"].range.gte == 1
-    assert (
-        semantic_conditions["embedding_model"].match.value
-        == REPOSITORY_EMBEDDING_MODEL
-    )
+    for key in ("embedding_model", "model_version"):
+        assert set(semantic_conditions[key].match.any) == {
+            "all-MiniLM-L6-v2", "sentence-transformers/all-MiniLM-L6-v2",
+        }
     assert (
         semantic_conditions["embedding_model_revision"].match.value
         == EMBEDDING_MODEL_REVISION

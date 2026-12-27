@@ -62,6 +62,14 @@ def _non_negative_int_env(name: str, default: int) -> int:
         raise ValueError(f"{name} must be a non-negative integer; got {value}.")
     return value
 
+_MINILM_MODEL_NAMES = ("all-MiniLM-L6-v2", "sentence-transformers/all-MiniLM-L6-v2")
+
+
+def embedding_model_names(model: str) -> tuple[str, ...]:
+    """Only the shipped MiniLM shorthand and Hub ID are aliases. Check revisions separately."""
+    return _MINILM_MODEL_NAMES if model in _MINILM_MODEL_NAMES else (model,)
+
+
 NOVELTY_THRESHOLD               = 0.35
 TOP_K_COMPARISONS               = 5
 EMBEDDING_MODEL                 = os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2")

@@ -45,12 +45,14 @@ from config import (
     REPOSITORY_EMBEDDING_MODEL,
     REPOSITORY_EMBEDDING_VERSION,
     REPOSITORY_FEATURE_SPEC_VERSION,
+    embedding_model_names,
 )
 from embedding.vector_contract import (
     FEEDBACK_STATE_REVISION_FIELD,
     USER_WRITE_FIELDS,
     REPOSITORY_SERVING_ELIGIBILITY_FIELD,
     REPOSITORY_SERVING_ELIGIBILITY_VERSION,
+    compatible_profile_encoder,
     repository_point_id,
     user_point_id,
 )
@@ -992,8 +994,9 @@ class OrderedFeedbackApplier:
                 == REPOSITORY_SERVING_ELIGIBILITY_VERSION
                 and int(payload.get("content_version") or 0)
                 >= int(os.getenv("V2_REQUIRED_CONTENT_VERSION", "1"))
-                and str(payload.get("embedding_model"))
-                == os.getenv("EMBEDDING_MODEL", REPOSITORY_EMBEDDING_MODEL)
+                and payload.get("embedding_model") in embedding_model_names(
+                    os.getenv("EMBEDDING_MODEL", REPOSITORY_EMBEDDING_MODEL)
+                )
                 and str(payload.get("embedding_model_revision"))
                 == os.getenv("EMBEDDING_MODEL_REVISION", EMBEDDING_MODEL_REVISION)
                 and str(payload.get("embedding_version")) in compatible_versions
@@ -1166,6 +1169,11 @@ class OrderedFeedbackApplier:
         if version != last + 1:
             return ApplyResult("gap", last), None
 
+        if not compatible_profile_encoder(
+            payload, os.getenv("EMBEDDING_MODEL", REPOSITORY_EMBEDDING_MODEL),
+            os.getenv("EMBEDDING_MODEL_REVISION", EMBEDDING_MODEL_REVISION),
+        ):
+            raise MissingVectorError("user")
         user_vector, user_vector_name = self._vector(user.vector, self.settings.user_vector_name)
         dimension = self.settings.vector_dimension if self._enforce_dimension else len(user_vector)
         current = self._finite_vector(user_vector, dimension, label="user vector")

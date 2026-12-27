@@ -780,6 +780,25 @@ def test_feedback_ledger_has_an_exact_serialized_byte_ceiling():
     assert qdrant.upserts == 0
 
 
+def test_feedback_accepts_only_the_pinned_minilm_alias(monkeypatch):
+    user_id, repo_id = str(uuid.uuid4()), str(uuid.uuid4())
+    qdrant = FakeQdrant(user_id, repo_id)
+    monkeypatch.setenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+    qdrant.user.payload.update(embedding_model="all-MiniLM-L6-v2", embedding_model_revision=EMBEDDING_MODEL_REVISION)
+    qdrant.repo.payload["embedding_model"] = "all-MiniLM-L6-v2"
+    applier = OrderedFeedbackApplier(qdrant, _settings())
+    assert applier.apply(_event(user_id, repo_id, 1, "dislike")).status == "applied"
+
+    qdrant.repo.payload["embedding_model_revision"] = "0" * 40
+    with pytest.raises(MissingVectorError):
+        applier.apply(_event(user_id, repo_id, 2, "like"))
+    qdrant.repo.payload["embedding_model_revision"] = EMBEDDING_MODEL_REVISION
+    qdrant.user.payload["embedding_model_revision"] = "0" * 40
+    with pytest.raises(MissingVectorError):
+        applier.apply(_event(user_id, repo_id, 2, "like"))
+    assert qdrant.upserts == 1
+
+
 def test_incompatible_repository_vector_never_updates_user_profile():
     user_id, repo_id = str(uuid.uuid4()), str(uuid.uuid4())
     qdrant = FakeQdrant(user_id, repo_id)
