@@ -965,11 +965,50 @@ def test_v2_heavy_ranker_reranks_full_vector_candidates_and_reports_served_model
     assert set(vector_calls[0]["ids"]) == set(client.repo_ids)
 
 
-def test_feed_relevance_keeps_profile_and_fuses_semantic_matches_after_heavy_ranking(
+def test_cold_interest_ranking_uses_the_retained_pool_and_defers_to_learned_history(
     local_recommendation_corpus, monkeypatch,
 ):
+    import numpy as np
+
     corpus = local_recommendation_corpus
-    monkeypatch.setenv("V2_FEED_RELEVANCE", "true")
+    monkeypatch.setenv("V2_FEED_RANKING_POLICY", "interests-v1")
+    axes = np.eye(2, REPOSITORY_EMBEDDING_DIM)
+    with patch("retrieval.v2_retriever.precompute_interest_vectors",
+               return_value={"mobile": axes[0], "database": axes[1]}):
+        retriever = _corpus_retriever(corpus, heavy=True)
+        retriever.warm_feed_relevance()
+
+    def page(second="database", version=0, cold=True):
+        corpus.client.upsert(corpus.user_collection, points=[models.PointStruct(
+            id=corpus.user_id, vector=VECTOR,
+            payload=_user_payload(interests=["mobile", second], last_feedback_version=version),
+        )])
+        batch = retriever.recommend_batch(corpus.user_id, 10, [], "mixed", cold_start=cold)
+        assert batch.ranker_applied
+        return [item.repo_id for item in batch.items]
+
+    # The second coordinate grows as similarity to the combined profile drops.
+    # Recover its best match without requesting another shortlist from Qdrant.
+    mixed = page()
+    candidates = retriever.ranker.calls[0][2]
+    target = max(candidates, key=lambda row: row["embedding"][1])["id"]
+    assert target in mixed[:5]
+    assert corpus.client.query_points.call_count == 1
+    assert corpus.client.retrieve.call_count == 2  # profile and retained vectors
+    assert target not in page(second="unknown topic")[:5]
+    assert target not in page(version=1)[:5]
+    assert target not in page(cold=False)[:5]
+
+
+@pytest.mark.parametrize("project_query", [True, False])
+def test_feed_relevance_keeps_profile_and_fuses_semantic_matches_after_heavy_ranking(
+    local_recommendation_corpus, monkeypatch, project_query,
+):
+    corpus = local_recommendation_corpus
+    if project_query:
+        monkeypatch.setenv("V2_FEED_RELEVANCE", "true")
+    else:
+        monkeypatch.setenv("V2_FEED_RANKING_POLICY", "fusion-v1")
     # The common first coordinate makes unrelated projects look nearly identical.
     # Only the target has the specific third-coordinate interest.
     target = corpus.repo_ids[-1]
@@ -981,8 +1020,9 @@ def test_feed_relevance_keeps_profile_and_fuses_semantic_matches_after_heavy_ran
         id=target, vector={QDRANT_VECTOR_NAME: interest}, payload=_repository_payload(target),
     )])
     retriever = _corpus_retriever(corpus, heavy=True)
-    with pytest.raises(RetrievalDependencyError, match="warmup"):
-        retriever.recommend_batch(corpus.user_id, 10, [])
+    if project_query:
+        with pytest.raises(RetrievalDependencyError, match="warmup"):
+            retriever.recommend_batch(corpus.user_id, 10, [])
     retriever.warm_feed_relevance()
     original = retriever.ranker.score_batch
 
@@ -998,10 +1038,14 @@ def test_feed_relevance_keeps_profile_and_fuses_semantic_matches_after_heavy_ran
     assert page.items[0].repo_id == target
     assert page.items[0].retrieval_scores["heavy"] == 0.1
     assert retriever.ranker.calls[0][0][0] == pytest.approx(1 / 1.0625**0.5)
-    assert corpus.client.query_points.call_args.kwargs["query"][0] < 0.5
+    query = corpus.client.query_points.call_args.kwargs["query"]
+    if project_query:
+        assert query[0] < 0.5
+    else:
+        assert query == pytest.approx(retriever.ranker.calls[0][0])
     next_page = retriever.recommend_batch(corpus.user_id, 10, [target], "second")
     assert target not in {item.repo_id for item in next_page.items}
-    assert len([call for call in corpus.client.scroll.call_args_list if call.kwargs["with_vectors"]]) == 1
+    assert len([call for call in corpus.client.scroll.call_args_list if call.kwargs["with_vectors"]]) == int(project_query)
 
 
 def test_followed_owner_repositories_receive_only_a_small_capped_boost():

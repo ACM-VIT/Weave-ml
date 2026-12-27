@@ -622,7 +622,13 @@ def _validate_ranker_and_retrieval(v: _Validator) -> None:
         v.issue("V2_HEAVY_RANKER_DEVICE", "must be auto, cpu or cuda")
     enabled = v.boolean("V2_HEAVY_RANKER_ENABLED")
     required = v.boolean("V2_HEAVY_RANKER_REQUIRED")
-    v.boolean("V2_FEED_RELEVANCE", default=False)
+    projected = v.boolean("V2_FEED_RELEVANCE", default=False)
+    v.boolean("V2_INTERLEAVE_EXPLORATION", default=False)
+    policy = v.environ.get("V2_FEED_RANKING_POLICY", "heavy").strip()
+    if policy not in {"heavy", "fusion-v1", "interests-v1"}:
+        v.issue("V2_FEED_RANKING_POLICY", "must be heavy, fusion-v1 or interests-v1")
+    elif projected and policy != "heavy":
+        v.issue("V2_FEED_RANKING_POLICY", "requires V2_FEED_RELEVANCE=false for unmodified queries")
     if enabled is not True:
         v.issue(
             "V2_HEAVY_RANKER_ENABLED",

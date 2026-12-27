@@ -24,7 +24,7 @@ from typing import Any, Callable
 import numpy as np
 from qdrant_client import QdrantClient
 from qdrant_client.http import models
-from qdrant_client.hybrid.fusion import reciprocal_rank_fusion
+from retrieval.interest_ranking import precompute_interest_vectors, fuse_relevance
 
 from config import (
     EMBEDDING_MODEL_REVISION,
@@ -306,6 +306,7 @@ class QdrantV2Retriever:
         self.app_env = os.getenv("APP_ENV", "development").strip().casefold()
         if assembler is None:
             assembler = FeedAssemblySystem(
+                interleave_exploration=self._boolean_env("V2_INTERLEAVE_EXPLORATION", default=False),
                 explore_fraction=self._float_env(
                     "V2_EXPLORATION_FRACTION", default=1 / 3, minimum=0.0, maximum=0.5
                 ),
@@ -500,7 +501,15 @@ class QdrantV2Retriever:
         # Compatibility for callers that inspect the configured primary model.
         self.model_version = self.heavy_model_version or self.hybrid_model_version
         self._catalog_direction = None
-        self.feed_relevance_enabled = self._boolean_env("V2_FEED_RELEVANCE", default=False)
+        self._interest_vectors = None
+        self._project_query = self._boolean_env("V2_FEED_RELEVANCE", default=False)
+        policy = os.getenv("V2_FEED_RANKING_POLICY", "heavy").strip()
+        if policy not in {"heavy", "fusion-v1", "interests-v1"}:
+            raise ValueError("Unknown V2_FEED_RANKING_POLICY")
+        if self._project_query and policy != "heavy":
+            raise ValueError("V2_FEED_RELEVANCE cannot be combined with a new ranking policy")
+        self.ranking_policy = "projected-fusion-v1" if self._project_query else policy
+        self.feed_relevance_enabled = self.ranking_policy != "heavy"
         if self.feed_relevance_enabled and (
             not self.heavy_ranker_required or self.max_candidates > TOTAL_CANDIDATE_POOL
         ):
@@ -508,7 +517,9 @@ class QdrantV2Retriever:
 
     def warm_feed_relevance(self) -> None:
         """Estimate common repository content once, independently of any viewer."""
-        if not self.feed_relevance_enabled or self._catalog_direction is not None:
+        if self.ranking_policy == "interests-v1" and self._interest_vectors is None:
+            self._interest_vectors = precompute_interest_vectors()
+        if not self._project_query or self._catalog_direction is not None:
             return
         sample_size = 256
         points, _ = self.client.scroll(
@@ -542,33 +553,10 @@ class QdrantV2Retriever:
         length = np.linalg.norm(residual)
         return (residual / length).tolist() if length > 1e-6 else vector
 
-    @staticmethod
-    def _fuse_relevance(ranked: list[RankedRepository]) -> list[RankedRepository]:
-        """Fuse positions, since heavy value and cosine have different scales."""
-        by_id = {item.repo_id: item for item in ranked}
-        semantic = [item for item in ranked if "semantic" in item.retrieval_scores]
-        if len(semantic) < 2:
-            return ranked
-        semantic.sort(key=lambda item: -item.retrieval_scores["semantic"])
-        if semantic[0].retrieval_scores["semantic"] == semantic[-1].retrieval_scores["semantic"]:
-            return ranked
-        # Prioritize purpose over the synthetic ranker's generic favorites.
-        # With k=1 the top semantic match contributes 4, the top heavy match 1.
-        # The client mutates scores. Use fresh, payload-free points and keep
-        # discovery-only candidates in the heavy list, never invent a cosine.
-        fused = reciprocal_rank_fusion(
-            [[models.ScoredPoint(id=item.repo_id, version=0, score=item.score)
-              for item in channel] for channel in (semantic, ranked)],
-            limit=len(ranked), ranking_constant_k=1, weights=[4.0, 1.0],
-        )
-        result = []
-        for point in fused:
-            item = by_id[str(point.id)]
-            result.append(replace(
-                item, score=point.score,
-                retrieval_scores={**item.retrieval_scores, "heavy": item.score},
-            ))
-        return result
+    def _ranking_ready(self) -> bool:
+        if self._project_query:
+            return self._catalog_direction is not None
+        return self.ranking_policy != "interests-v1" or bool(self._interest_vectors)
 
     @staticmethod
     def _boolean_env(name: str, *, default: bool) -> bool:
@@ -817,7 +805,8 @@ class QdrantV2Retriever:
             collection_name=self.user_collection,
             ids=[user_point_id(user_id)],
             with_vectors=True,
-            with_payload=_USER_RETRIEVAL_PAYLOAD_FIELDS,
+            with_payload=([*_USER_RETRIEVAL_PAYLOAD_FIELDS, "last_feedback_version"]
+                          if self.ranking_policy == "interests-v1" else _USER_RETRIEVAL_PAYLOAD_FIELDS),
             **qdrant_timeout(self.qdrant_timeout_seconds),
         )
 
@@ -1865,7 +1854,7 @@ class QdrantV2Retriever:
         model_context=None,
     ) -> RecommendationBatch:
         check_deadline()
-        if self.feed_relevance_enabled and self._catalog_direction is None:
+        if not self._ranking_ready():
             raise RetrievalDependencyError("Feed relevance warmup is incomplete")
         effective_input = None
         def decode_profile(points):
@@ -2257,8 +2246,15 @@ class QdrantV2Retriever:
             raise RetrievalDependencyError("Requested scoring capture requires actual compatible heavy scoring")
         ranker_applied = heavy_ranked is not None
         ranked = heavy_ranked if heavy_ranked is not None else hybrid_ranked
-        if ranker_applied and self._catalog_direction is not None:
-            ranked = self._fuse_relevance(ranked)
+        if ranker_applied and self.feed_relevance_enabled:
+            # Both the backend and the applied profile must agree about cold start.
+            version = user_profile.get("last_feedback_version")
+            use_interests = (cold_start and model_context is None and self._interest_vectors is not None
+                             and type(version) is int and version == 0)
+            ranked = fuse_relevance(
+                ranked, profile=user_profile if use_interests else None,
+                vectors=vectors, interest_vectors=self._interest_vectors,
+            )
         ranked = self._apply_social_boost(
             ranked,
             {str(uuid.UUID(repo_id)) for repo_id in (social_repo_ids or [])},
@@ -2472,7 +2468,7 @@ class QdrantV2Retriever:
                 )
 
     def health(self) -> dict[str, Any]:
-        if self.feed_relevance_enabled and self._catalog_direction is None:
+        if not self._ranking_ready():
             raise RuntimeError("Feed relevance warmup is incomplete")
         if self.heavy_ranker_required and self.ranker is None:
             raise RuntimeError(
@@ -2532,6 +2528,8 @@ class QdrantV2Retriever:
             "minimum_eligible_repository_points": self.minimum_eligible_repositories,
             "heavy_ranker_enabled": self.heavy_ranker_enabled,
             "feed_relevance_enabled": self.feed_relevance_enabled,
+            "feed_ranking_policy": self.ranking_policy,
+            "interleave_exploration": getattr(self.assembler, "interleave_exploration", False),
             "diversity_mode": self.diversity_mode,
             "diversity_traffic_percent": self.diversity_traffic_percent,
             "heavy_ranker_required": self.heavy_ranker_required,

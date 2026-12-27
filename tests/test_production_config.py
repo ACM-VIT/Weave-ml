@@ -155,6 +155,20 @@ def test_optional_erasure_authority_cannot_be_shared_with_serving_or_capture() -
     assert key in issue_names(environment)
 
 
+def test_feed_ranking_rejects_conflicting_query_policies_at_preflight_and_startup(monkeypatch):
+    from retrieval.v2_retriever import QdrantV2Retriever
+
+    env = valid_production_env()
+    env.update(V2_FEED_RANKING_POLICY="fusion-v1", V2_INTERLEAVE_EXPLORATION="true")
+    assert not issue_names(env)
+    env["V2_FEED_RELEVANCE"] = "true"
+    assert "V2_FEED_RANKING_POLICY" in issue_names(env)
+    monkeypatch.setenv("V2_FEED_RANKING_POLICY", "fusion-v1")
+    monkeypatch.setenv("V2_FEED_RELEVANCE", "true")
+    with pytest.raises(ValueError, match="V2_FEED_RELEVANCE"):
+        QdrantV2Retriever(client=object(), heavy_ranker_enabled=False)
+
+
 def test_ranker_device_preflight_does_not_require_target_hardware() -> None:
     environment = valid_production_env()
     environment["V2_HEAVY_RANKER_DEVICE"] = "cuda"
