@@ -20,8 +20,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
+import numpy as np
 from qdrant_client import QdrantClient
 from qdrant_client.http import models
+from qdrant_client.hybrid.fusion import reciprocal_rank_fusion
 
 from config import (
     EMBEDDING_MODEL_REVISION,
@@ -480,6 +482,76 @@ class QdrantV2Retriever:
 
         # Compatibility for callers that inspect the configured primary model.
         self.model_version = self.heavy_model_version or self.hybrid_model_version
+        self._catalog_direction = None
+        self.feed_relevance_enabled = self._boolean_env("V2_FEED_RELEVANCE", default=False)
+        if self.feed_relevance_enabled and (
+            not self.heavy_ranker_required or self.max_candidates > TOTAL_CANDIDATE_POOL
+        ):
+            raise ValueError("Feed relevance requires strict heavy ranking and a bounded pool")
+
+    def warm_feed_relevance(self) -> None:
+        """Estimate common repository content once, independently of any viewer."""
+        if not self.feed_relevance_enabled or self._catalog_direction is not None:
+            return
+        sample_size = 256
+        points, _ = self.client.scroll(
+            collection_name=self.repository_collection,
+            scroll_filter=self._eligible_filter(),
+            limit=sample_size,
+            with_payload=_REPOSITORY_RETRIEVAL_PAYLOAD_FIELDS,
+            with_vectors=[QDRANT_VECTOR_NAME],
+            **qdrant_timeout(self.qdrant_timeout_seconds),
+        )
+        vectors = [
+            candidate.vector for point in points
+            if (candidate := self._eligible_repository_point(point)) is not None
+        ]
+        if len(vectors) != sample_size:
+            raise RetrievalDependencyError("Feed relevance needs 256 compatible repository vectors")
+        mean = np.mean(vectors, axis=0)
+        length = np.linalg.norm(mean)
+        if not np.isfinite(length) or length < 1e-6:
+            raise RetrievalDependencyError("Invalid catalog direction")
+        self._catalog_direction = mean / length
+
+    def _semantic_query(self, vector: list[float]) -> list[float]:
+        # Remove only the shared component for nearest-neighbor lookup. The
+        # ranker, capture and feedback must all see the original user vector.
+        direction = self._catalog_direction
+        if direction is None:
+            return vector
+        query = np.asarray(vector)
+        residual = query - (query @ direction) * direction
+        length = np.linalg.norm(residual)
+        return (residual / length).tolist() if length > 1e-6 else vector
+
+    @staticmethod
+    def _fuse_relevance(ranked: list[RankedRepository]) -> list[RankedRepository]:
+        """Fuse positions, since heavy value and cosine have different scales."""
+        by_id = {item.repo_id: item for item in ranked}
+        semantic = [item for item in ranked if "semantic" in item.retrieval_scores]
+        if len(semantic) < 2:
+            return ranked
+        semantic.sort(key=lambda item: -item.retrieval_scores["semantic"])
+        if semantic[0].retrieval_scores["semantic"] == semantic[-1].retrieval_scores["semantic"]:
+            return ranked
+        # Prioritize purpose over the synthetic ranker's generic favorites.
+        # With k=1 the top semantic match contributes 4, the top heavy match 1.
+        # The client mutates scores. Use fresh, payload-free points and keep
+        # discovery-only candidates in the heavy list, never invent a cosine.
+        fused = reciprocal_rank_fusion(
+            [[models.ScoredPoint(id=item.repo_id, version=0, score=item.score)
+              for item in channel] for channel in (semantic, ranked)],
+            limit=len(ranked), ranking_constant_k=1, weights=[4.0, 1.0],
+        )
+        result = []
+        for point in fused:
+            item = by_id[str(point.id)]
+            result.append(replace(
+                item, score=point.score,
+                retrieval_scores={**item.retrieval_scores, "heavy": item.score},
+            ))
+        return result
 
     @staticmethod
     def _boolean_env(name: str, *, default: bool) -> bool:
@@ -1756,6 +1828,8 @@ class QdrantV2Retriever:
         model_context=None,
     ) -> RecommendationBatch:
         check_deadline()
+        if self.feed_relevance_enabled and self._catalog_direction is None:
+            raise RetrievalDependencyError("Feed relevance warmup is incomplete")
         effective_input = None
         def decode_profile(points):
             nonlocal effective_input
@@ -1860,7 +1934,7 @@ class QdrantV2Retriever:
                 if user_vector:
                     try:
                         semantic = self._semantic(
-                            user_vector, max(limit * 5, 100), eligibility_cache,
+                            self._semantic_query(user_vector), max(limit * 5, 100), eligibility_cache,
                             include_vectors=inline_vectors, exclude_repo_ids=excluded,
                             minimum_candidates=limit, budget=budget,
                             work=work,
@@ -2135,6 +2209,8 @@ class QdrantV2Retriever:
             raise RetrievalDependencyError("Requested scoring capture requires actual compatible heavy scoring")
         ranker_applied = heavy_ranked is not None
         ranked = heavy_ranked if heavy_ranked is not None else hybrid_ranked
+        if ranker_applied and self._catalog_direction is not None:
+            ranked = self._fuse_relevance(ranked)
         ranked = self._apply_social_boost(
             ranked,
             {str(uuid.UUID(repo_id)) for repo_id in (social_repo_ids or [])},
@@ -2348,6 +2424,8 @@ class QdrantV2Retriever:
                 )
 
     def health(self) -> dict[str, Any]:
+        if self.feed_relevance_enabled and self._catalog_direction is None:
+            raise RuntimeError("Feed relevance warmup is incomplete")
         if self.heavy_ranker_required and self.ranker is None:
             raise RuntimeError(
                 "V2 heavy ranker is required but unavailable: "
@@ -2405,6 +2483,7 @@ class QdrantV2Retriever:
             "allow_missing_embedding_revision": self.allow_missing_embedding_revision,
             "minimum_eligible_repository_points": self.minimum_eligible_repositories,
             "heavy_ranker_enabled": self.heavy_ranker_enabled,
+            "feed_relevance_enabled": self.feed_relevance_enabled,
             "diversity_mode": self.diversity_mode,
             "diversity_traffic_percent": self.diversity_traffic_percent,
             "heavy_ranker_required": self.heavy_ranker_required,

@@ -147,6 +147,8 @@ async def lifespan(app: FastAPI):
     warmup_future = None
     warmup_deadline = None
     runtime = retriever()
+    if getattr(runtime, "feed_relevance_enabled", False) and not warmup_enabled:
+        raise RuntimeError("Feed relevance requires inference warmup")
 
     def warm_inference() -> dict:
         if stop_warmup.is_set() or time.monotonic() >= warmup_deadline:
@@ -182,6 +184,8 @@ async def lifespan(app: FastAPI):
                     runtime.ranker = None
                     runtime.ranker_error = "heavy ranker inference warmup failed"
                     logger.warning("Optional heavy ranker warmup failed; using hybrid fallback")
+        if getattr(runtime, "feed_relevance_enabled", False) and not stop_warmup.is_set():
+            runtime.warm_feed_relevance()
         if time.monotonic() >= warmup_deadline:
             stop_warmup.set()
             raise RuntimeError("Inference warmup exceeded its startup deadline")

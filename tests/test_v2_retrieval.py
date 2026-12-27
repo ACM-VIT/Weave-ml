@@ -891,6 +891,45 @@ def test_v2_heavy_ranker_reranks_full_vector_candidates_and_reports_served_model
     assert set(vector_calls[0]["ids"]) == set(client.repo_ids)
 
 
+def test_feed_relevance_keeps_profile_and_fuses_semantic_matches_after_heavy_ranking(
+    local_recommendation_corpus, monkeypatch,
+):
+    corpus = local_recommendation_corpus
+    monkeypatch.setenv("V2_FEED_RELEVANCE", "true")
+    # The common first coordinate makes unrelated projects look nearly identical.
+    # Only the target has the specific third-coordinate interest.
+    target = corpus.repo_ids[-1]
+    interest = [1.0, 0.0, 0.25, *VECTOR[3:]]
+    corpus.client.upsert(corpus.user_collection, points=[models.PointStruct(
+        id=corpus.user_id, vector=interest, payload=_user_payload(),
+    )])
+    corpus.client.upsert(corpus.repository_collection, points=[models.PointStruct(
+        id=target, vector={QDRANT_VECTOR_NAME: interest}, payload=_repository_payload(target),
+    )])
+    retriever = _corpus_retriever(corpus, heavy=True)
+    with pytest.raises(RetrievalDependencyError, match="warmup"):
+        retriever.recommend_batch(corpus.user_id, 10, [])
+    retriever.warm_feed_relevance()
+    original = retriever.ranker.score_batch
+
+    def prefers_generic(*args):
+        results = original(*args)
+        for result in results:
+            if result["repo_id"] == target:
+                result["final_score"] = 0.1
+        return sorted(results, key=lambda r: -r["final_score"])
+
+    retriever.ranker.score_batch = prefers_generic
+    page = retriever.recommend_batch(corpus.user_id, 10, [], "first")
+    assert page.items[0].repo_id == target
+    assert page.items[0].retrieval_scores["heavy"] == 0.1
+    assert retriever.ranker.calls[0][0][0] == pytest.approx(1 / 1.0625**0.5)
+    assert corpus.client.query_points.call_args.kwargs["query"][0] < 0.5
+    next_page = retriever.recommend_batch(corpus.user_id, 10, [target], "second")
+    assert target not in {item.repo_id for item in next_page.items}
+    assert len([call for call in corpus.client.scroll.call_args_list if call.kwargs["with_vectors"]]) == 1
+
+
 def test_followed_owner_repositories_receive_only_a_small_capped_boost():
     repo_ids = [str(uuid.uuid4()) for _ in range(8)]
     ranked = [
