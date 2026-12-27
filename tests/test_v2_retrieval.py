@@ -446,6 +446,40 @@ def test_history_exclusion_api_preserves_backend_generation_contract(
     assert body["served_ranker"] == ("heavy" if heavy else "hybrid")
 
 
+def test_deep_session_ranks_only_sql_tail_and_requires_proven_exhaustion(
+    local_recommendation_corpus, monkeypatch,
+):
+    from fastapi.testclient import TestClient
+    from api import main as api_main
+
+    monkeypatch.setenv("INTERNAL_API_SECRET", "history-contract-secret")
+    corpus = local_recommendation_corpus
+    active = _corpus_retriever(corpus, heavy=True)
+    active.minimum_eligible_repositories = len(corpus.repo_ids)
+    client = TestClient(api_main.app)
+
+    def request(ids):
+        return client.post("/api/v2/recommendations/generate",
+            headers={"x-internal-secret": "history-contract-secret"},
+            json={"schema_version": 2, "generation_id": str(uuid.uuid4()),
+                  "user_id": corpus.user_id, "feed_version": 7, "limit": 45,
+                  "exclude_repo_ids": corpus.repo_ids[:500], "candidate_repo_ids": ids,
+                  "context": {"cold_start": False}})
+
+    with patch("api.v2.retriever", return_value=active):
+        tail = corpus.repo_ids[-12:]
+        result = request(tail)
+        assert result.status_code == 200
+        assert {item["repo_id"] for item in result.json()["items"]} == set(tail)
+        assert result.json()["ranker_applied"]
+        assert request([str(uuid.uuid4())]).status_code == 503
+        assert request([]).json()["items"] == []
+        active.minimum_eligible_repositories += 1
+        assert request([]).status_code == 503
+        assert request(corpus.repo_ids[:501]).status_code == 422
+        assert len(request(None).json()["items"]) == 45
+
+
 def test_exclusion_filter_keeps_defensive_validation_and_deduplication(
     local_recommendation_corpus,
 ):

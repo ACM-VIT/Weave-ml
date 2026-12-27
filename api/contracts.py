@@ -223,6 +223,7 @@ class RecommendationRequest(StrictModel):
             raise ValueError("Captured requests require an exact decimal string; ordinary requests require an integer")
         return self
     exclude_repo_ids: list[uuid.UUID] = Field(default_factory=list, max_length=500)
+    candidate_repo_ids: list[uuid.UUID] | None = Field(default=None, max_length=500)
     social_repo_ids: list[uuid.UUID] = Field(default_factory=list, max_length=500)
     social_candidates: list[SocialCandidate] = Field(default_factory=list, max_length=100, json_schema_extra={"uniqueItems": True})
 
@@ -232,10 +233,10 @@ class RecommendationRequest(StrictModel):
         return validate_social_candidates(value)
     context: RecommendationContext
 
-    @field_validator("exclude_repo_ids", "social_repo_ids")
+    @field_validator("exclude_repo_ids", "social_repo_ids", "candidate_repo_ids")
     @classmethod
-    def unique_repository_ids(cls, value: list[uuid.UUID]) -> list[uuid.UUID]:
-        if len(set(value)) != len(value):
+    def unique_repository_ids(cls, value: list[uuid.UUID] | None) -> list[uuid.UUID] | None:
+        if value is not None and len(set(value)) != len(value):
             raise ValueError("repository ID lists must be unique")
         return value
 

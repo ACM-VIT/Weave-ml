@@ -41,6 +41,7 @@ class CapturedRequest:
     locale: str | None
     options: CaptureOptions
     model_context: object | None = None
+    candidate_repo_ids: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)

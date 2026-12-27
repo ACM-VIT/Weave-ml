@@ -15,6 +15,7 @@ import uuid
 from collections.abc import Mapping
 from concurrent.futures import Future
 from contextlib import nullcontext
+from copy import copy
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -234,6 +235,16 @@ class _DiscoveryPlan:
 
 class QdrantV2Retriever:
     """V2 candidate retrieval plus fail-safe heavy-ranker serving."""
+
+    _candidate_ids: frozenset[str] | None = None
+
+    def for_candidates(self, ids: tuple[str, ...]) -> QdrantV2Retriever:
+        # Keep the connection pool, ranker and synchronized metrics shared.
+        # Never share a viewer's SQL window through the discovery cache.
+        scoped = copy(self)
+        scoped._candidate_ids = frozenset(ids)
+        scoped._discovery_revision_provider = None
+        return scoped
 
     def __init__(
         self,
@@ -640,7 +651,7 @@ class QdrantV2Retriever:
         return list(value)
 
     def _eligible_filter(
-        self, *, exclude_repo_ids: set[str | int] | None = None
+        self, *, exclude_repo_ids: set[str | int] | None = None, global_catalog: bool = False
     ) -> models.Filter:
         # Filtering in Qdrant happens before the retrieval limit is applied, so
         # stale pre-contract points cannot crowd valid backend repositories out.
@@ -685,6 +696,8 @@ class QdrantV2Retriever:
                     match=models.MatchValue(value=self.embedding_model_revision),
                 )
             )
+        if self._candidate_ids is not None and not global_catalog:
+            must.append(models.HasIdCondition(has_id=sorted(self._candidate_ids)))
         # The store uses canonical backend UUIDs as point IDs, and
         # _canonical_id rejects points whose payload and point ID disagree.
         # Exclude history before *every* channel's bounded selection so a
@@ -712,6 +725,8 @@ class QdrantV2Retriever:
         require_vector: bool = True,
     ) -> _EligibleRepositoryPoint | None:
         point_id = str(getattr(point, "id", ""))
+        if self._candidate_ids is not None and point_id not in self._candidate_ids:
+            return None
         cache_key = (point_id, require_vector)
         if cache is not None and cache_key in cache:
             return cache[cache_key]
@@ -1612,6 +1627,22 @@ class QdrantV2Retriever:
         # Neither ANN nor ordered discovery can prove that every eligible ID
         # was seen. Check one complete, ID-only page, within the same budget.
         minimum = max(1, self.minimum_eligible_repositories)
+        if self._candidate_ids is not None:
+            # Only an explicitly empty SQL window proves exhaustion. Missing
+            # or incompatible vectors for a nonempty window are retryable.
+            if self._candidate_ids:
+                return False
+            try:
+                result = run_retrieval_io("semantic", lambda: self.client.count(
+                    collection_name=self.repository_collection,
+                    count_filter=self._eligible_filter(global_catalog=True),
+                    exact=True, **qdrant_timeout(self.qdrant_timeout_seconds),
+                ))
+                return result.count >= minimum
+            except CooperativeDeadlineExceeded:
+                raise
+            except Exception as exc:
+                raise RetrievalDependencyError("Cannot verify eligible catalog minimum") from exc
         if len(excluded) < minimum:
             return False
         limit = budget.reserve(len(excluded))
@@ -1863,6 +1894,8 @@ class QdrantV2Retriever:
         lifecycle_social = self.lifecycle_policy == POLICY_VERSION
         lookup_policy = replace(social_policy, max_lookup=100) if lifecycle_social else social_policy
         social_ids = lookup_social_ids(social_rows, lookup_policy, excluded)
+        if self._candidate_ids is not None:
+            social_ids = [repo_id for repo_id in social_ids if repo_id in self._candidate_ids]
         social_read_limit = 0
         if social_policy.injects and social_ids:
             social_read_limit = budget.reserve(len(social_ids))

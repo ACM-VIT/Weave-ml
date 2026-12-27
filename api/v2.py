@@ -1267,8 +1267,13 @@ def _onboard_user_job(request: OnboardingJob) -> dict[str, Any]:
         ) from exc
 
 
+def _request_retriever(candidate_ids: tuple[str, ...] | None):
+    active = retriever()
+    return active if candidate_ids is None else active.for_candidates(candidate_ids)
+
+
 def _captured_recommendation_job(request: CapturedRequest):
-    return execute_captured_request(retriever(), request)
+    return execute_captured_request(_request_retriever(request.candidate_repo_ids), request)
 
 
 @router.post(
@@ -1289,13 +1294,14 @@ async def generate_recommendations(
         context = request.model_context
         model_context = Context(str(request.user_id), context.session_id, int(context.epoch), context.policy_sha256,
             int(context.minimum_applied_operation_version), int(context.required_profile_version), int(context.as_of_ms))
+    candidate_ids = None if request.candidate_repo_ids is None else tuple(map(str, request.candidate_repo_ids))
     capture_job = None
     if request.scoring_capture is not None:
         options = authorized_capture_options(http_request, request.feed_version)
         capture_job = CapturedRequest(str(request.user_id), str(request.generation_id), request.feed_version,
             request.limit, tuple(str(item) for item in request.exclude_repo_ids),
             tuple(str(item) for item in request.social_repo_ids), tuple(request.social_candidates),
-            request.context.cold_start, request.context.locale, options, model_context)
+            request.context.cold_start, request.context.locale, options, model_context, candidate_ids)
     arguments = (
         str(request.user_id), request.limit,
         [str(item) for item in request.exclude_repo_ids], str(request.generation_id),
@@ -1308,9 +1314,9 @@ async def generate_recommendations(
             http_request, recommendation_timeout_seconds(),
             (lambda: run_recommendation_job(partial(_captured_recommendation_job, capture_job)))
             if capture_job is not None else (lambda: run_recommendation_job(
-                partial(retriever().recommend_batch, *arguments, model_context=model_context)
+                partial(_request_retriever(candidate_ids).recommend_batch, *arguments, model_context=model_context)
             )) if model_context is not None else (lambda: run_recommendation_job(
-                retriever().recommend_batch, *arguments,
+                _request_retriever(candidate_ids).recommend_batch, *arguments,
             )),
         )
     except HTTPException:
