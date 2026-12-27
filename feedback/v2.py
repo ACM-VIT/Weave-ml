@@ -1442,18 +1442,22 @@ class OrderedFeedbackConsumer:
         return self.settings.read_batch_size if self._scheduler is None else min(
             self.settings.read_batch_size, self._scheduler.capacity - self._scheduler.pending)
 
-    def _messages(self):
+    def _messages(self, *, wait: bool):
         count = self._read_capacity()
         if count <= 0:
             return
+        block_ms = self.settings.read_block_ms
         try:
+            # XAUTOCLAIM resets the idle clock even on entries we cannot
+            # schedule. A recovered page can belong entirely to one viewer.
+            # The synchronous path waits for lane space before each submission.
             claimed = self.redis.xautoclaim(
                 self.settings.stream_name,
                 self.settings.consumer_group,
                 self.consumer,
                 self.settings.reclaim_idle_ms,
                 self._reclaim_cursor,
-                count=count,
+                count=count if wait else min(count, UserFeedbackScheduler.USER_CAPACITY),
             )
             if claimed:
                 raw_cursor = claimed[0]
@@ -1464,6 +1468,10 @@ class OrderedFeedbackConsumer:
                 )
                 self._reclaim_cursor = "0-0" if next_cursor == "0-0" else next_cursor
             messages = claimed[1] if claimed and len(claimed) > 1 else []
+            if not wait and (messages or self._reclaim_cursor != "0-0"):
+                # Let new traffic take its turn without sleeping a full idle
+                # poll between each pair of already-pending events.
+                block_ms = min(block_ms, 100)
             yield from self._repository_messages(messages)
         except Exception:
             logger.error(
@@ -1478,7 +1486,7 @@ class OrderedFeedbackConsumer:
             self.consumer,
             {self.settings.stream_name: ">"},
             count=count,
-            block=self.settings.read_block_ms,
+            block=block_ms,
         )
         for _, messages in response or []:
             yield from self._repository_messages(messages)
@@ -1946,7 +1954,7 @@ class OrderedFeedbackConsumer:
             scheduler = self._scheduler
             try:
                 if scheduler.wait_capacity():
-                    for message_id, payload in self._messages():
+                    for message_id, payload in self._messages(wait=wait):
                         if self._admission_stop.is_set():
                             break
                         try:

@@ -1069,6 +1069,31 @@ def test_feedback_worker_logging_writes_structured_json_to_stdout(capsys):
         package_logger.propagate = previous_propagate
 
 
+def test_restart_drains_a_single_viewers_burst_without_waiting_for_another_reclaim_window():
+    user_id, repo_id = str(uuid.uuid4()), str(uuid.uuid4())
+    settings = _settings(read_batch_size=20)
+    qdrant, redis = FakeQdrant(user_id, repo_id), FakeRedis()
+    pending = [(f"{i}-0", _event(user_id, repo_id, i)) for i in range(1, 7)]
+
+    def claim(*args, count):
+        # A claimed entry is no longer eligible until its idle timer expires.
+        batch = pending[:count]
+        del pending[:count]
+        return ("0-0", batch)
+
+    redis.xautoclaim = claim
+    redis.xreadgroup = lambda *args, **kwargs: []
+    consumer = OrderedFeedbackConsumer(redis, OrderedFeedbackApplier(qdrant, settings), settings)
+    try:
+        for _ in range(6):
+            consumer.run_once(wait=False)
+            consumer._scheduler.drain()
+        assert redis.acks == [f"{i}-0" for i in range(1, 7)]
+        assert qdrant.user.payload["last_feedback_version"] == 6
+    finally:
+        consumer.close()
+
+
 def test_consumer_read_batch_reuses_repository_snapshot_without_reusing_user_state():
     user_id, repo_id = str(uuid.uuid4()), str(uuid.uuid4())
     settings = _settings()

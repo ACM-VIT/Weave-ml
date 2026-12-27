@@ -97,7 +97,7 @@ def test_consumer_refreshes_heartbeat_during_slow_processing(monkeypatch):
         else pytest.fail("heartbeat was not refreshed while processing")
     )
     consumer = OrderedFeedbackConsumer(redis_client=redis, applier=applier)
-    consumer._messages = lambda: iter(
+    consumer._messages = lambda *, wait: iter(
         [("1-0", {"user_id": str(uuid.uuid4())})]
     )
     monkeypatch.setattr("feedback.v2.CONSUMER_HEARTBEAT_TTL_SECONDS", 0.3)

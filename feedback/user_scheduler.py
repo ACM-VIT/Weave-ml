@@ -27,6 +27,8 @@ class UserFeedbackScheduler:
     Redis pending list, never acknowledged here or retried ahead of earlier work.
     """
 
+    USER_CAPACITY = 2  # One executing and one waiting.
+
     def __init__(self, process: Callable[[Work], bool], *, workers: int, capacity: int):
         if not 1 <= workers <= 16 or not workers <= capacity <= 1000:
             raise ValueError(
@@ -64,7 +66,7 @@ class UserFeedbackScheduler:
             ):
                 return False
             queue = self._queues.get(work.user_id)
-            if len(queue or ()) + int(work.user_id in self._active) >= 2:
+            if len(queue or ()) + int(work.user_id in self._active) >= self.USER_CAPACITY:
                 return False
             queue = self._queues.setdefault(work.user_id, deque())
             queue.append(work)
@@ -90,7 +92,7 @@ class UserFeedbackScheduler:
                     or (
                         len(self._queues.get(user_id, ()))
                         + int(user_id in self._active)
-                        < 2
+                        < self.USER_CAPACITY
                         and len(self._ids) < self.capacity
                     )
                 )
