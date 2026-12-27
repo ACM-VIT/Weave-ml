@@ -50,7 +50,8 @@ class FrozenModelHistory(StrictModel):
             raise ValueError('every model policy value must be explicit')
         values['embedding'] = model.EmbeddingIdentity(**values['embedding'])
         policy = model.Policy(**values)
-        if (policy.embedding.model != self.snapshot.bundle.embedding.model
+        from config import embedding_model_names
+        if (policy.embedding.model not in embedding_model_names(self.snapshot.bundle.embedding.model)
                 or policy.embedding.revision != self.snapshot.bundle.embedding.revision
                 or policy.repository_recipe != self.snapshot.bundle.embedding.recipe):
             raise ValueError('history policy and frozen embedding identity differ')

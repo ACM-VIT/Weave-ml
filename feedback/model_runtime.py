@@ -155,8 +155,10 @@ class ModelRuntime:
         exact_keys(policy_data, tuple(field.name for field in fields(Policy)))
         policy_data['embedding'] = EmbeddingIdentity(**policy_data['embedding'])
         self.policy = Policy(**policy_data)
-        from config import EMBEDDING_MODEL_REVISION, REPOSITORY_EMBEDDING_MODEL, REPOSITORY_EMBEDDING_VERSION
-        if self.policy.embedding != EmbeddingIdentity(REPOSITORY_EMBEDDING_MODEL, EMBEDDING_MODEL_REVISION, 384):
+        from config import EMBEDDING_MODEL_REVISION, REPOSITORY_EMBEDDING_MODEL, REPOSITORY_EMBEDDING_VERSION, embedding_model_names
+        # Preserve the signed policy's original spelling and digest.
+        if (self.policy.embedding.model not in embedding_model_names(REPOSITORY_EMBEDDING_MODEL)
+                or self.policy.embedding.revision != EMBEDDING_MODEL_REVISION):
             raise ValueError('model lane must retain the frozen production encoder identity')
         if self.policy.repository_recipe != REPOSITORY_EMBEDDING_VERSION:
             raise ValueError('model policy must identify the frozen repository embedding recipe')

@@ -24,6 +24,7 @@ from embedding.vector_contract import (
     repository_payload_defaults,
 )
 from inference.feed_assembly import FeedAssemblySystem
+from inference.scoring_runtime import CaptureOptions
 from retrieval.discovery_cache import DiscoveryRevision, SharedDiscoveryCache
 from retrieval.v2_retriever import (
     QdrantV2Retriever,
@@ -349,6 +350,43 @@ def test_history_exclusions_do_not_exhaust_a_bounded_candidate_pool(
         assert not {candidate["id"] for candidate in candidates} & set(excluded)
 
 
+def test_required_heavy_exhaustion_needs_a_healthy_fully_excluded_catalog(local_recommendation_corpus):
+    corpus = local_recommendation_corpus
+    corpus.client.delete(corpus.repository_collection, points_selector=corpus.repo_ids[48:])
+    retriever = _corpus_retriever(corpus, heavy=True)
+    retriever.minimum_eligible_repositories = 48
+    first = retriever.recommend_batch(corpus.user_id, 45, [])
+    seen = [item.repo_id for item in first.items]
+    last = retriever.recommend_batch(corpus.user_id, 45, seen)
+    assert len(first.items) == 45 and len(last.items) == 3
+    seen.extend(item.repo_id for item in last.items)
+
+    end = retriever.recommend_batch(corpus.user_id, 45, seen)
+    assert end.items == [] and end.embedding_version == "none"
+    assert end.heavy_ranker_selected and not end.ranker_applied
+    assert end.served_ranker == "heavy" and end.fallback_code is None
+    assert len(retriever.ranker.calls) == 2
+    assert retriever._ranking_counter_snapshot()["hybrid_served"] == 0
+
+    with pytest.raises(RetrievalDependencyError):
+        retriever.recommend_batch(corpus.user_id, 45, seen, scoring_capture=CaptureOptions("1", "a" * 40))
+    with patch.object(corpus.client, "query_points", side_effect=TimeoutError):
+        with pytest.raises(RetrievalDependencyError):
+            retriever.recommend_batch(corpus.user_id, 45, seen)
+    # A rejected unseen row is not proof of exhaustion, even when the number
+    # of exclusions happens to match the size of the eligible index.
+    corpus.client.set_payload(corpus.repository_collection, {"doc_quality": "invalid"}, [seen[-1]])
+    with pytest.raises(RetrievalDependencyError):
+        retriever.recommend_batch(corpus.user_id, 45, [*seen[:-1], corpus.repo_ids[-1]])
+    corpus.client.delete(corpus.repository_collection, points_selector=seen[:1])
+    with pytest.raises(RetrievalDependencyError):
+        retriever.recommend_batch(corpus.user_id, 45, seen)
+    retriever.minimum_eligible_repositories = 0
+    corpus.client.delete(corpus.repository_collection, points_selector=seen[1:])
+    with pytest.raises(RetrievalDependencyError):
+        retriever.recommend_batch(corpus.user_id, 45, seen)
+
+
 def test_discovery_only_applies_history_exclusions_before_channel_limits(
     local_recommendation_corpus,
 ):
@@ -406,6 +444,40 @@ def test_history_exclusion_api_preserves_backend_generation_contract(
     assert len(body["items"]) == 45
     assert {item["repo_id"] for item in body["items"]} <= set(corpus.repo_ids[500:])
     assert body["served_ranker"] == ("heavy" if heavy else "hybrid")
+
+
+def test_deep_session_ranks_only_sql_tail_and_requires_proven_exhaustion(
+    local_recommendation_corpus, monkeypatch,
+):
+    from fastapi.testclient import TestClient
+    from api import main as api_main
+
+    monkeypatch.setenv("INTERNAL_API_SECRET", "history-contract-secret")
+    corpus = local_recommendation_corpus
+    active = _corpus_retriever(corpus, heavy=True)
+    active.minimum_eligible_repositories = len(corpus.repo_ids)
+    client = TestClient(api_main.app)
+
+    def request(ids):
+        return client.post("/api/v2/recommendations/generate",
+            headers={"x-internal-secret": "history-contract-secret"},
+            json={"schema_version": 2, "generation_id": str(uuid.uuid4()),
+                  "user_id": corpus.user_id, "feed_version": 7, "limit": 45,
+                  "exclude_repo_ids": corpus.repo_ids[:500], "candidate_repo_ids": ids,
+                  "context": {"cold_start": False}})
+
+    with patch("api.v2.retriever", return_value=active):
+        tail = corpus.repo_ids[-12:]
+        result = request(tail)
+        assert result.status_code == 200
+        assert {item["repo_id"] for item in result.json()["items"]} == set(tail)
+        assert result.json()["ranker_applied"]
+        assert request([str(uuid.uuid4())]).status_code == 503
+        assert request([]).json()["items"] == []
+        active.minimum_eligible_repositories += 1
+        assert request([]).status_code == 503
+        assert request(corpus.repo_ids[:501]).status_code == 422
+        assert len(request(None).json()["items"]) == 45
 
 
 def test_exclusion_filter_keeps_defensive_validation_and_deduplication(
@@ -720,6 +792,46 @@ def test_v2_retrieval_applies_diversity_freshness_and_deterministic_exploration(
     assert first[0].repo_id == client.repo_ids[7]
 
 
+def test_interleaved_discovery_spreads_new_topics_and_replays_the_generation():
+    import random
+    from collections import Counter
+
+    rows = [
+        dict(repo_id=str(i), score=150 - i, owner_github_id=str(i + 1),
+             primary_language=f"language-{i % 15}",
+             fork_family_github_id=str(i + 1), topics=["Go" if i < 80 else f"topic-{i}"])
+        for i in range(150)
+    ]
+    rows[80]["owner_github_id"] = rows[0]["owner_github_id"]
+    rows[81]["fork_family_github_id"] = rows[1]["fork_family_github_id"]
+    assembler = FeedAssemblySystem(interleave_exploration=True)
+
+    def feed(seed):
+        return [int(item["repo_id"]) for item in assembler.shape_batch(
+            rows + [rows[0]], seen_repo_ids={"82"}, target_size=45, randomizer=random.Random(seed),
+        )]
+
+    page = feed(42)
+    assert page == feed(42) and page != feed(43)
+    assert len(set(page)) == len(page) == 45 and page[:3] == [0, 1, 2]
+    assert [i for i in page if i < 30] == list(range(30))
+    assert not {80, 81, 82}.intersection(page)
+    assert max(Counter(rows[i]["primary_language"] for i in page).values()) <= 5
+    sampled = [pos for pos, i in enumerate(page) if i >= 30]
+    assert all(b - a > 1 for a, b in zip(sampled, sampled[1:]))
+    surprises = [pos + 1 for pos, i in enumerate(page) if i >= 80]
+    assert 4 <= len(surprises) <= 5 and 4 <= surprises[0] <= 8
+    assert all(6 <= b - a <= 13 for a, b in zip(surprises, surprises[1:]))
+
+
+def test_interleaved_discovery_keeps_short_or_unlabeled_feeds_useful():
+    rows = [dict(repo_id=str(i), score=10 - i) for i in range(7)]
+    assembler = FeedAssemblySystem(interleave_exploration=True)
+    for size in (3, 7):
+        page = assembler.shape_batch(rows, target_size=size)
+        assert [item["repo_id"] for item in page] == [str(i) for i in range(size)]
+
+
 def _diversity_candidate(number, vector, **overrides):
     from inference.diversity import DiversityCandidate
     values = dict(repo_id=str(uuid.UUID(int=number)), score=1 - number / 100,
@@ -853,6 +965,89 @@ def test_v2_heavy_ranker_reranks_full_vector_candidates_and_reports_served_model
     assert set(vector_calls[0]["ids"]) == set(client.repo_ids)
 
 
+def test_cold_interest_ranking_uses_the_retained_pool_and_defers_to_learned_history(
+    local_recommendation_corpus, monkeypatch,
+):
+    import numpy as np
+
+    corpus = local_recommendation_corpus
+    monkeypatch.setenv("V2_FEED_RANKING_POLICY", "interests-v1")
+    axes = np.eye(2, REPOSITORY_EMBEDDING_DIM)
+    with patch("retrieval.v2_retriever.precompute_interest_vectors",
+               return_value={"mobile": axes[0], "database": axes[1]}):
+        retriever = _corpus_retriever(corpus, heavy=True)
+        retriever.warm_feed_relevance()
+
+    def page(second="database", version=0, cold=True):
+        corpus.client.upsert(corpus.user_collection, points=[models.PointStruct(
+            id=corpus.user_id, vector=VECTOR,
+            payload=_user_payload(interests=["mobile", second], last_feedback_version=version),
+        )])
+        batch = retriever.recommend_batch(corpus.user_id, 10, [], "mixed", cold_start=cold)
+        assert batch.ranker_applied
+        return [item.repo_id for item in batch.items]
+
+    # The second coordinate grows as similarity to the combined profile drops.
+    # Recover its best match without requesting another shortlist from Qdrant.
+    mixed = page()
+    candidates = retriever.ranker.calls[0][2]
+    target = max(candidates, key=lambda row: row["embedding"][1])["id"]
+    assert target in mixed[:5]
+    assert corpus.client.query_points.call_count == 1
+    assert corpus.client.retrieve.call_count == 2  # profile and retained vectors
+    assert target not in page(second="unknown topic")[:5]
+    assert target not in page(version=1)[:5]
+    assert target not in page(cold=False)[:5]
+
+
+@pytest.mark.parametrize("project_query", [True, False])
+def test_feed_relevance_keeps_profile_and_fuses_semantic_matches_after_heavy_ranking(
+    local_recommendation_corpus, monkeypatch, project_query,
+):
+    corpus = local_recommendation_corpus
+    if project_query:
+        monkeypatch.setenv("V2_FEED_RELEVANCE", "true")
+    else:
+        monkeypatch.setenv("V2_FEED_RANKING_POLICY", "fusion-v1")
+    # The common first coordinate makes unrelated projects look nearly identical.
+    # Only the target has the specific third-coordinate interest.
+    target = corpus.repo_ids[-1]
+    interest = [1.0, 0.0, 0.25, *VECTOR[3:]]
+    corpus.client.upsert(corpus.user_collection, points=[models.PointStruct(
+        id=corpus.user_id, vector=interest, payload=_user_payload(),
+    )])
+    corpus.client.upsert(corpus.repository_collection, points=[models.PointStruct(
+        id=target, vector={QDRANT_VECTOR_NAME: interest}, payload=_repository_payload(target),
+    )])
+    retriever = _corpus_retriever(corpus, heavy=True)
+    if project_query:
+        with pytest.raises(RetrievalDependencyError, match="warmup"):
+            retriever.recommend_batch(corpus.user_id, 10, [])
+    retriever.warm_feed_relevance()
+    original = retriever.ranker.score_batch
+
+    def prefers_generic(*args):
+        results = original(*args)
+        for result in results:
+            if result["repo_id"] == target:
+                result["final_score"] = 0.1
+        return sorted(results, key=lambda r: -r["final_score"])
+
+    retriever.ranker.score_batch = prefers_generic
+    page = retriever.recommend_batch(corpus.user_id, 10, [], "first")
+    assert page.items[0].repo_id == target
+    assert page.items[0].retrieval_scores["heavy"] == 0.1
+    assert retriever.ranker.calls[0][0][0] == pytest.approx(1 / 1.0625**0.5)
+    query = corpus.client.query_points.call_args.kwargs["query"]
+    if project_query:
+        assert query[0] < 0.5
+    else:
+        assert query == pytest.approx(retriever.ranker.calls[0][0])
+    next_page = retriever.recommend_batch(corpus.user_id, 10, [target], "second")
+    assert target not in {item.repo_id for item in next_page.items}
+    assert len([call for call in corpus.client.scroll.call_args_list if call.kwargs["with_vectors"]]) == int(project_query)
+
+
 def test_followed_owner_repositories_receive_only_a_small_capped_boost():
     repo_ids = [str(uuid.uuid4()) for _ in range(8)]
     ranked = [
@@ -960,10 +1155,10 @@ def test_v2_filters_eligibility_before_limits_and_uses_ordered_discovery():
         == REPOSITORY_SERVING_ELIGIBILITY_VERSION
     )
     assert semantic_conditions["content_version"].range.gte == 1
-    assert (
-        semantic_conditions["embedding_model"].match.value
-        == REPOSITORY_EMBEDDING_MODEL
-    )
+    for key in ("embedding_model", "model_version"):
+        assert set(semantic_conditions[key].match.any) == {
+            "all-MiniLM-L6-v2", "sentence-transformers/all-MiniLM-L6-v2",
+        }
     assert (
         semantic_conditions["embedding_model_revision"].match.value
         == EMBEDDING_MODEL_REVISION
@@ -1165,6 +1360,35 @@ def test_required_v2_cold_start_waits_for_onboarding_vector_without_hybrid():
     assert counters["heavy_served"] == 0
     assert counters["hybrid_served"] == 0
     assert counters["fallback_user_vector_unavailable"] == 1
+
+
+def test_only_confirmed_missing_profiles_signal_backend_repair(monkeypatch):
+    from fastapi.testclient import TestClient
+    from api import main as api_main
+
+    monkeypatch.setenv("INTERNAL_API_SECRET", "profile-contract-secret")
+    client = HeavyRankerQdrant()
+    retriever = QdrantV2Retriever(
+        client=client, ranker=DeterministicHeavyRanker(), heavy_ranker_enabled=True,
+        heavy_ranker_required=True, heavy_ranker_traffic_percent=100,
+    )
+    payload = {
+        "schema_version": 2, "generation_id": str(uuid.uuid4()), "user_id": client.user_id,
+        "feed_version": 7, "limit": 2, "exclude_repo_ids": [], "context": {"cold_start": False},
+    }
+    http = TestClient(api_main.app, headers={"x-internal-secret": "profile-contract-secret"})
+    invalid = SimpleNamespace(id=client.user_id, vector=VECTOR, payload=_user_payload(embedding_model_revision="stale"))
+    with patch("api.v2.retriever", return_value=retriever), patch.object(
+        retriever, "_fetch_user_profile", side_effect=[[], [invalid], ConnectionError("internal")],
+    ):
+        missing = http.post("/api/v2/recommendations/generate", json=payload)
+        assert missing.status_code == 503
+        assert missing.json()["code"] == "USER_VECTOR_UNAVAILABLE"
+        assert missing.json()["detail"] == "User profile vector is unavailable."
+        for _ in range(2):
+            unavailable = http.post("/api/v2/recommendations/generate", json=payload)
+            assert unavailable.status_code == 503
+            assert unavailable.json()["code"] == "DEPENDENCY_UNAVAILABLE"
 
 
 def test_missing_profile_modes_are_explicit_for_cold_and_normal_requests():

@@ -8,6 +8,7 @@ renewable lock from :mod:`feedback.user_lock`.
 
 from __future__ import annotations
 
+import base64
 import json
 import hashlib
 import logging
@@ -18,6 +19,7 @@ import signal
 import socket
 import threading
 import uuid
+import zlib
 from copy import deepcopy
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -43,11 +45,14 @@ from config import (
     REPOSITORY_EMBEDDING_MODEL,
     REPOSITORY_EMBEDDING_VERSION,
     REPOSITORY_FEATURE_SPEC_VERSION,
+    embedding_model_names,
 )
 from embedding.vector_contract import (
     FEEDBACK_STATE_REVISION_FIELD,
+    USER_WRITE_FIELDS,
     REPOSITORY_SERVING_ELIGIBILITY_FIELD,
     REPOSITORY_SERVING_ELIGIBILITY_VERSION,
+    compatible_profile_encoder,
     repository_point_id,
     user_point_id,
 )
@@ -57,7 +62,7 @@ from feedback.event_handlers import (
     LATENT_KEY,
     vector_delta,
 )
-from feedback.interactions import get_interaction
+from feedback.interactions import get_interaction, validate_first_occurrence
 from feedback.safe_logging import configure_feedback_worker_logging
 from feedback.user_lock import LockAcquisitionError, LockLostError, user_vector_lock
 from feedback.v2_settings import V2FeedbackSettings
@@ -134,13 +139,6 @@ ALPHAS = {
 
 REJECTIONS_KEY = "feedback_rejections"
 PENDING_REJECTION_KEY = "pending_feedback_rejection"
-_USER_WRITE_CAS_FIELDS = (
-    "profile_version",
-    "job_id",
-    "last_feedback_version",
-    "last_feedback_event_id",
-    FEEDBACK_STATE_REVISION_FIELD,
-)
 _DLQ_METADATA_FIELDS = {
     "source_stream",
     "source_message_id",
@@ -277,6 +275,15 @@ def _redis_field(value: Any) -> str:
     return str(value)
 
 
+def _decode_feedback_fields(payload: Mapping[str, Any]) -> Mapping[str, Any]:
+    # Only decode the two strings emitted by _redis_field. Malformed values
+    # go through per-event rejection without failing the rest of the batch.
+    first = payload.get("first_occurrence")
+    if first in ("true", "false"):
+        return {**payload, "first_occurrence": first == "true"}
+    return payload
+
+
 def _event_fingerprint(event: Mapping[str, Any]) -> str:
     try:
         canonical = json.dumps(
@@ -357,6 +364,11 @@ class DurableFeedbackProducer:
     def enqueue(self, events: Iterable[dict[str, Any]]) -> tuple[int, int]:
         commands: list[tuple[str, str, list[str]]] = []
         for event in events:
+            if "first_occurrence" in event:
+                validate_first_occurrence(event.get("event_type", ""), event["first_occurrence"])
+                if event["first_occurrence"] is None:
+                    event = dict(event)
+                    del event["first_occurrence"]
             raw_event_id = event.get("event_id")
             try:
                 event_id = str(uuid.UUID(str(raw_event_id)))
@@ -709,6 +721,10 @@ class OrderedFeedbackApplier:
         if event_type == "impression" or not definition.realtime:
             raise PermanentFeedbackError("offline-only events cannot modify the online vector")
         normalized["event_type"] = event_type
+        try:
+            validate_first_occurrence(event_type, event.get("first_occurrence"))
+        except ValueError as exc:
+            raise PermanentFeedbackError(str(exc)) from exc
 
         raw_dwell = event.get("dwell_ms")
         if event_type == "dwell":
@@ -766,12 +782,36 @@ class OrderedFeedbackApplier:
         return vector
 
     @staticmethod
-    def _adjustments(payload: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    def _pack_delta(delta: np.ndarray) -> str:
+        # Group equal-significance bytes for compression. Keep every binary64
+        # bit so replacing a reaction subtracts exactly the applied change.
+        planes = delta.astype("<f8", copy=False).view("u1").reshape(-1, 8).T
+        return base64.b85encode(zlib.compress(planes.tobytes())).decode("ascii")
+
+    @classmethod
+    def _reaction_delta(cls, stored: Mapping[str, Any], dimension: int) -> np.ndarray:
+        if "delta_f64_v1" not in stored:
+            return cls._finite_vector(stored.get("delta"), dimension, label="stored feedback delta")
+        encoded = stored["delta_f64_v1"]
+        if not isinstance(encoded, str) or len(encoded) > dimension * 11 + 64 or "delta" in stored:
+            raise FeedbackStateError("invalid packed reaction")
+        try:
+            decoder = zlib.decompressobj()
+            raw = decoder.decompress(base64.b85decode(encoded), dimension * 8 + 1)
+        except (ValueError, zlib.error) as exc:
+            raise FeedbackStateError("invalid packed reaction") from exc
+        if not decoder.eof or decoder.unused_data or len(raw) != dimension * 8:
+            raise FeedbackStateError("invalid packed reaction length")
+        delta = np.frombuffer(raw, dtype="u1").reshape(8, dimension).T.copy().view("<f8").ravel()
+        return cls._finite_vector(delta, dimension, label="stored feedback delta")
+
+    @classmethod
+    def _adjustments(cls, payload: Mapping[str, Any], dimension: int) -> dict[str, dict[str, Any]]:
         value = payload.get(ADJUSTMENTS_KEY, {})
         if not isinstance(value, Mapping):
             raise FeedbackStateError(f"{ADJUSTMENTS_KEY} must be an object")
-        adjustments = deepcopy(dict(value))
-        for repo_id, repo_state in adjustments.items():
+        adjustments = {}
+        for repo_id, repo_state in value.items():
             if not isinstance(repo_id, str) or not isinstance(repo_state, Mapping):
                 raise FeedbackStateError(f"{ADJUSTMENTS_KEY} contains invalid repository state")
             validated_state: dict[str, Any] = {}
@@ -781,7 +821,15 @@ class OrderedFeedbackApplier:
                 action = stored.get("action")
                 if not isinstance(action, str) or not action:
                     raise FeedbackStateError(f"{ADJUSTMENTS_KEY} contains an invalid action")
-                validated_state[family] = dict(stored)
+                # Compact legacy arrays on the next owned transition. Do not
+                # change the snapshot on a read, duplicate or rejected write.
+                entry = dict(stored)
+                if family == "reaction" and "delta" in entry:
+                    entry["delta_f64_v1"] = cls._pack_delta(cls._reaction_delta(entry, dimension))
+                    del entry["delta"]
+                if family == "save":
+                    entry.pop("delta", None)
+                validated_state[family] = entry
             adjustments[repo_id] = validated_state
         return adjustments
 
@@ -913,7 +961,7 @@ class OrderedFeedbackApplier:
                 normalized = self.normalize_event(event)
             except PermanentFeedbackError:
                 continue
-            if get_interaction(normalized["event_type"]).reversal_of:
+            if normalized.get("first_occurrence") is False or get_interaction(normalized["event_type"]).reversal_of:
                 continue
             repo_id = repository_point_id(normalized["repo_id"])
             if repo_id not in ids:
@@ -964,8 +1012,9 @@ class OrderedFeedbackApplier:
                 == REPOSITORY_SERVING_ELIGIBILITY_VERSION
                 and int(payload.get("content_version") or 0)
                 >= int(os.getenv("V2_REQUIRED_CONTENT_VERSION", "1"))
-                and str(payload.get("embedding_model"))
-                == os.getenv("EMBEDDING_MODEL", REPOSITORY_EMBEDDING_MODEL)
+                and payload.get("embedding_model") in embedding_model_names(
+                    os.getenv("EMBEDDING_MODEL", REPOSITORY_EMBEDDING_MODEL)
+                )
                 and str(payload.get("embedding_model_revision"))
                 == os.getenv("EMBEDDING_MODEL_REVISION", EMBEDDING_MODEL_REVISION)
                 and str(payload.get("embedding_version")) in compatible_versions
@@ -992,6 +1041,8 @@ class OrderedFeedbackApplier:
         next attempt reads the newer profile and reapplies the ordered event.
         """
 
+        if "account_deleted" in expected_payload:
+            raise FeedbackWriteConflict()
         if "model_policy_sha256" in expected_payload:
             raise FeedbackStateError("negotiated user model requires the ordered model-operation lane")
         try:
@@ -1005,13 +1056,13 @@ class OrderedFeedbackApplier:
                     models,
                     point_id=point.id,
                     payload=expected_payload,
-                    fields=_USER_WRITE_CAS_FIELDS,
+                    fields=USER_WRITE_FIELDS,
                 ),
             )
             stored = self.qdrant.retrieve(
                 collection_name=self.settings.user_collection,
                 ids=[point.id],
-                with_payload=list(_USER_WRITE_CAS_FIELDS),
+                with_payload=list(USER_WRITE_FIELDS),
                 with_vectors=False,
             )
         except FeedbackProcessingError:
@@ -1021,18 +1072,23 @@ class OrderedFeedbackApplier:
         if not stored or not payload_matches(
             self._payload(stored[0]),
             self._payload(point),
-            _USER_WRITE_CAS_FIELDS,
+            USER_WRITE_FIELDS,
         ):
             raise FeedbackWriteConflict()
 
     def apply(self, event: Mapping[str, Any]) -> ApplyResult:
-        normalized = self.normalize_event(event)
-        user = self._user(normalized["user_id"])
+        if not isinstance(event, Mapping):
+            raise PermanentFeedbackError("feedback event must be an object")
+        user = self._user(self._canonical_uuid(event.get("user_id"), "user_id"))
+        # Erasure is terminal even when a policy change would reject a formerly
+        # valid event. Live profiles still validate the entire event in prepare.
+        if self._payload(user) == {"account_deleted": True} and not user.vector:
+            return ApplyResult("erased", 0)
         if "model_policy_sha256" in self._payload(user):
             raise FeedbackStateError("negotiated user model requires the ordered model-operation lane")
         # Legacy callers retain exactly one read and the existing fenced write.
         # The enabled coordinator calls prepare directly with pinned sources.
-        result, point = self.prepare(normalized, user=user, repository_vector=self._repository_vector)
+        result, point = self.prepare(event, user=user, repository_vector=self._repository_vector)
         if point is not None:
             self._upsert(point, expected_payload=self._payload(user))
         return result
@@ -1131,20 +1187,26 @@ class OrderedFeedbackApplier:
         if version != last + 1:
             return ApplyResult("gap", last), None
 
+        if not compatible_profile_encoder(
+            payload, os.getenv("EMBEDDING_MODEL", REPOSITORY_EMBEDDING_MODEL),
+            os.getenv("EMBEDDING_MODEL_REVISION", EMBEDDING_MODEL_REVISION),
+        ):
+            raise MissingVectorError("user")
         user_vector, user_vector_name = self._vector(user.vector, self.settings.user_vector_name)
         dimension = self.settings.vector_dimension if self._enforce_dimension else len(user_vector)
         current = self._finite_vector(user_vector, dimension, label="user vector")
         accumulator = self._finite_vector(
             payload.get(LATENT_KEY, current), dimension, label="feedback latent vector"
         ).copy()
-        adjustments = self._adjustments(payload)
+        adjustments = self._adjustments(payload, dimension)
         applied_signals = self._applied_signals(payload)
         definition = get_interaction(normalized["event_type"])
         repo_state = adjustments.get(repo_id, {})
         tracked_repositories = set(adjustments) | set(applied_signals)
+        first_occurrence = normalized.get("first_occurrence")
         persists_repository_state = (
             bool(definition.state_family) and not definition.reversal_of
-        ) or definition.apply_once
+        ) or (definition.apply_once and first_occurrence is None)
         if (
             repo_id not in tracked_repositories
             and persists_repository_state
@@ -1153,15 +1215,27 @@ class OrderedFeedbackApplier:
             raise TrackedRepositoryLimitError()
 
         def transition_delta() -> np.ndarray:
-            return self._finite_vector(
+            alpha = self._alpha(normalized)
+            delta = self._finite_vector(
                 vector_delta(
                     accumulator,
                     repository_vector(repo_id, dimension),
-                    self._alpha(normalized),
+                    alpha,
                 ),
                 dimension,
                 label="feedback delta",
             )
+            if alpha < 0:
+                # Negative interpolation amplifies the latent vector on every
+                # dismissal. Bound its length so later Likes still have weight,
+                # and record the applied change for reaction replacement.
+                candidate = accumulator + delta
+                length = float(np.linalg.norm(candidate))
+                if not math.isfinite(length):
+                    raise FeedbackStateError("feedback produced an invalid vector")
+                if length > 1.0:
+                    return candidate / length - accumulator
+            return delta
 
         if definition.reversal_of:
             family = definition.state_family or ""
@@ -1175,22 +1249,24 @@ class OrderedFeedbackApplier:
             stored = repo_state.get(family)
             if not stored or stored.get("action") != normalized["event_type"]:
                 if stored:
-                    accumulator -= self._finite_vector(
-                        stored.get("delta"), dimension, label="stored feedback delta"
-                    )
+                    accumulator -= self._reaction_delta(stored, dimension)
                 delta = transition_delta()
                 accumulator += delta
                 adjustments[repo_id] = repo_state
                 repo_state[family] = {
                     "action": normalized["event_type"],
-                    "delta": delta.tolist(),
+                    # Save has no opposite state. Unsave only clears the marker.
+                    **({"delta_f64_v1": self._pack_delta(delta)} if family == "reaction" else {}),
                     "event_id": normalized["event_id"],
                 }
         elif definition.apply_once:
-            repo_signals = applied_signals.setdefault(repo_id, [])
-            if normalized["event_type"] not in repo_signals:
+            # SQL decides first occurrence for new events. Keep pre-migration
+            # markers authoritative while the ordered cursor fences redelivery.
+            repo_signals = applied_signals.get(repo_id, [])
+            if first_occurrence is not False and normalized["event_type"] not in repo_signals:
                 accumulator += transition_delta()
-                repo_signals.append(normalized["event_type"])
+                if first_occurrence is None:
+                    applied_signals[repo_id] = [*repo_signals, normalized["event_type"]]
         else:
             accumulator += transition_delta()
 
@@ -1340,6 +1416,7 @@ class OrderedFeedbackConsumer:
         self.release_id = _runtime_release_id(production=self.settings.production)
         self.heartbeat_value = f"{self.release_id}|{self.consumer}"
         self._reclaim_cursor = "0-0"
+        self._pending_min = "-"
         self._scheduler: UserFeedbackScheduler | None = None
         self._poll_lock = threading.Lock()
         self._closed = False
@@ -1366,28 +1443,70 @@ class OrderedFeedbackConsumer:
         return self.settings.read_batch_size if self._scheduler is None else min(
             self.settings.read_batch_size, self._scheduler.capacity - self._scheduler.pending)
 
-    def _messages(self):
-        count = self._read_capacity()
-        if count <= 0:
-            return
+    @staticmethod
+    def _lane_id(message_id: str, payload: Mapping[str, Any]) -> str:
         try:
-            claimed = self.redis.xautoclaim(
-                self.settings.stream_name,
-                self.settings.consumer_group,
-                self.consumer,
-                self.settings.reclaim_idle_ms,
-                self._reclaim_cursor,
-                count=count,
-            )
-            if claimed:
-                raw_cursor = claimed[0]
-                next_cursor = (
-                    raw_cursor.decode("utf-8")
-                    if isinstance(raw_cursor, bytes)
-                    else str(raw_cursor)
+            return str(uuid.UUID(str(payload.get("user_id"))))
+        except (TypeError, ValueError, AttributeError):
+            return f"invalid:{message_id}"
+
+    def _claim_available_lanes(self, scheduler: UserFeedbackScheduler, capacity: int):
+        # XAUTOCLAIM cannot skip a full viewer. Inspect one bounded pending page
+        # without resetting idle clocks, advancing past even a fully blocked page.
+        stream, group = self.settings.stream_name, self.settings.consumer_group
+        size, idle = self.settings.read_batch_size, self.settings.reclaim_idle_ms
+        page = self.redis.xpending_range(stream, group, self._pending_min, "+", size)
+        self._pending_min = f"({page[-1]['message_id']}" if len(page) == size else "-"
+        ids = [row["message_id"] for row in page if row["time_since_delivered"] >= idle]
+        if not ids:
+            return []
+        with self.redis.pipeline(transaction=False) as pipe:
+            for message_id in ids:
+                pipe.xrange(stream, message_id, message_id)
+            rows = pipe.execute()
+        # One per viewer per pass. Only this poll submits, so each free slot
+        # stays available. XCLAIM rechecks idle time against concurrent consumers.
+        selected = {}
+        for row in rows:
+            if not row:  # Another worker acknowledged and deleted it.
+                continue
+            message_id, payload = row[0]
+            viewer = self._lane_id(message_id, payload)
+            if viewer not in selected and scheduler.can_admit(message_id, viewer):
+                selected[viewer] = message_id
+                if len(selected) == capacity:
+                    break
+        if not selected:
+            return []
+        return self.redis.xclaim(stream, group, self.consumer, idle, list(selected.values()))
+
+    def _messages(self, *, wait: bool):
+        capacity = self._read_capacity()
+        if capacity <= 0:
+            return
+        block_ms = self.settings.read_block_ms
+        try:
+            scheduler = self._scheduler
+            count = capacity if wait or scheduler is None else min(capacity, scheduler.reclaim_capacity)
+            if not count and scheduler is not None:
+                messages = self._claim_available_lanes(scheduler, capacity)
+            else:
+                claimed = self.redis.xautoclaim(
+                    self.settings.stream_name,
+                    self.settings.consumer_group,
+                    self.consumer,
+                    self.settings.reclaim_idle_ms,
+                    self._reclaim_cursor,
+                    count=count,
                 )
-                self._reclaim_cursor = "0-0" if next_cursor == "0-0" else next_cursor
-            messages = claimed[1] if claimed and len(claimed) > 1 else []
+                if claimed:
+                    cursor = claimed[0]
+                    self._reclaim_cursor = cursor.decode("utf-8") if isinstance(cursor, bytes) else str(cursor)
+                messages = claimed[1] if claimed and len(claimed) > 1 else []
+            if not wait and (not count or messages or self._reclaim_cursor != "0-0"):
+                # Let new traffic take its turn without sleeping a full idle
+                # poll between each pair of already-pending events.
+                block_ms = min(block_ms, 100)
             yield from self._repository_messages(messages)
         except Exception:
             logger.error(
@@ -1402,7 +1521,7 @@ class OrderedFeedbackConsumer:
             self.consumer,
             {self.settings.stream_name: ">"},
             count=count,
-            block=self.settings.read_block_ms,
+            block=block_ms,
         )
         for _, messages in response or []:
             yield from self._repository_messages(messages)
@@ -1410,6 +1529,10 @@ class OrderedFeedbackConsumer:
     def _repository_messages(self, messages):
         # Scope snapshots to each actual reclaim/new-read response. Do not
         # buffer pending work while waiting for the following blocking read.
+        messages = [
+            (message_id, _decode_feedback_fields(payload))
+            for message_id, payload in messages
+        ]
         context = (
             self.applier.repository_read_batch(payload for _, payload in messages)
             if isinstance(self.applier, OrderedFeedbackApplier)
@@ -1789,7 +1912,7 @@ class OrderedFeedbackConsumer:
                         reason="an earlier feedback version has not been applied",
                     )
                     return finalized
-                if result.status not in {"applied", "duplicate"}:
+                if result.status not in {"applied", "duplicate", "erased"}:
                     finalized = self._retry(
                         message_id,
                         payload,
@@ -1866,13 +1989,10 @@ class OrderedFeedbackConsumer:
             scheduler = self._scheduler
             try:
                 if scheduler.wait_capacity():
-                    for message_id, payload in self._messages():
+                    for message_id, payload in self._messages(wait=wait):
                         if self._admission_stop.is_set():
                             break
-                        try:
-                            user_id = str(uuid.UUID(str(payload.get("user_id"))))
-                        except (TypeError, ValueError, AttributeError):
-                            user_id = f"invalid:{message_id}"
+                        user_id = self._lane_id(message_id, payload)
                         snapshot = (getattr(self.applier._repository_batches, "points", None)
                             if isinstance(self.applier, OrderedFeedbackApplier) else None)
                         # Excess deliveries stay unacknowledged in Redis; no

@@ -25,6 +25,7 @@ _ROUTES = {
     "/api/v2/repositories/embed",
     "/api/v2/repositories/refresh",
     "/api/v2/users/onboard",
+    "/api/v2/users/erase",
     "/api/v2/health",
     "/api/v2/health/live",
     "/api/v2/health/ready",

@@ -3,8 +3,9 @@ import random
 import logging
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from datetime import datetime, timezone
+from itertools import islice
 from typing import Any, Callable, Dict, List
 
 from inference.diversity import DiversityCandidate, DiversityPolicy, DiversityResult, rerank_diverse
@@ -30,6 +31,7 @@ class FeedAssemblySystem:
         freshness_window_hours=48.0,
         freshness_boost=0.25,
         explore_fraction=1 / 3,
+        interleave_exploration: bool = False,
         max_same_language=5,
         generation_reference_capacity=65_536,
         generation_reference_ttl_seconds=6 * 60 * 60,
@@ -37,6 +39,7 @@ class FeedAssemblySystem:
         self.freshness_window_hours = freshness_window_hours
         self.freshness_boost = freshness_boost
         self.explore_fraction = explore_fraction
+        self.interleave_exploration = interleave_exploration
         self.max_same_language = max_same_language
         self.generation_reference_capacity = int(generation_reference_capacity)
         self.generation_reference_ttl_seconds = float(
@@ -120,8 +123,8 @@ class FeedAssemblySystem:
         ``target_size`` is applied *before* exploration is selected.  This is
         important for the serving path: shuffling the bottom third of a
         150-item pool and subsequently returning its first 15 items does not
-        explore anything.  The exploitation prefix remains stable while the
-        returned tail is sampled deterministically from the lower-ranked pool.
+        explore anything. By default the sampled tail follows the ranked
+        prefix. Opt-in interleaving distributes it across the generation.
         """
         if target_size is not None and target_size <= 0:
             return []
@@ -270,6 +273,11 @@ class FeedAssemblySystem:
             return ordered[:target_count]
 
         explore_count = max(1, int(target_count * self.explore_fraction))
+        if self.interleave_exploration:
+            return self._interleave(
+                ordered, target_count, explore_count, randomizer or random.Random(generation_id or 0),
+            )
+
         # Always retain a non-empty, stable exploitation tier.
         explore_count = min(explore_count, target_count - 1)
         exploit_count = target_count - explore_count
@@ -321,6 +329,86 @@ class FeedAssemblySystem:
             exploration_tier = exploration_tier[:explore_count]
 
         return exploitation_tier + exploration_tier
+
+    def _interleave(self, ordered: list[dict], size: int, count: int, rng: random.Random) -> list[dict]:
+        # A shared random offset keeps exploration evenly spaced and leaves
+        # three leading matches intact, including across generation boundaries.
+        count = min(count, (size - 3) // 2)
+        if not count:
+            return ordered[:size]
+        offset = rng.random()
+        slots = [3 + int((i + offset) * (size - 3) / count) for i in range(count)]
+        slots[0] = min(slots[0], 7)
+        quota = min(count, max(1, (size + 5) // 10))
+        surprises = [slots[i * count // quota] for i in range(quota)]
+
+        def topics(item):
+            values = item.get("topics")
+            if not isinstance(values, (list, tuple)):
+                return set()
+            return {v.strip().casefold() for v in values[:200]
+                    if isinstance(v, str) and 0 < len(v) <= 128 and v.strip()}
+
+        matches = ordered[:size - count]
+        familiar = set().union(*(topics(item) for item in matches[:10]))
+        if not familiar:
+            return ordered[:size]
+
+        # Any candidate can use an open language slot. Allow overflow only
+        # where the original ranked page already needed it to reach size.
+        def language(item):
+            return str(item.get("primary_language") or "").casefold()
+
+        baseline = Counter(map(language, ordered[:size]))
+        used = Counter(map(language, matches))
+
+        def take(item):
+            key = language(item)
+            if key and used[key] >= max(self.max_same_language, baseline[key]):
+                return False
+            used[key] += 1
+            return True
+
+        owners = {item.get("owner_github_id") for item in matches}
+        families = {item.get("fork_family_github_id") for item in matches}
+        adjacent, novel = [], []
+        for item in ordered[size - count:]:
+            labels = topics(item)
+            if labels & familiar:
+                adjacent.append(item)
+            elif labels:
+                novel.append((item, labels))
+
+        # Randomize within the best two candidates per slot before looking
+        # deeper for independent topics. Missing metadata cannot prove novelty.
+        shortlist = novel[:2 * quota]
+        rng.shuffle(shortlist)
+        picks = {}
+        for item, labels in shortlist + novel[2 * quota:]:
+            owner, family = item.get("owner_github_id"), item.get("fork_family_github_id")
+            if labels & familiar or (owner and owner in owners) or (family and family in families):
+                continue
+            if not take(item):
+                continue
+            picks[surprises[len(picks)]] = item
+            owners.add(owner)
+            families.add(family)
+            familiar.update(labels)
+            if len(picks) == quota:
+                break
+
+        needed = count - len(picks)
+        shortlist = adjacent[:2 * needed]
+        rng.shuffle(shortlist)
+        related = (item for item in shortlist if take(item))
+        picks.update(zip([slot for slot in slots if slot not in picks], related))
+        # Fill every unused slot in rank order, including sparse generations.
+        selected = {item["repo_id"] for item in picks.values()}
+        rest = (item for item in ordered[size - count:] if item["repo_id"] not in selected and take(item))
+        matches.extend(islice(rest, count - len(picks)))
+        for slot in sorted(picks):
+            matches.insert(slot, picks[slot])
+        return matches
 
     @staticmethod
     def process_feed_assembly(candidates: List[Dict[str, Any]], target_size: int = 15) -> List[str]:

@@ -31,6 +31,17 @@ def constant_time_secret_matches(supplied: str | None, expected: str) -> bool:
         return False
 
 
+def internal_api_secret_matches(supplied: str | None) -> bool:
+    """Accept current/previous inbound keys while requiring a current key."""
+    current = os.getenv("INTERNAL_API_SECRET")
+    if not current:
+        return False
+    previous = os.getenv("INTERNAL_API_SECRET_PREVIOUS")
+    current_matches = constant_time_secret_matches(supplied, current)
+    previous_matches = constant_time_secret_matches(supplied, previous) if previous else False
+    return current_matches | previous_matches
+
+
 def _positive_int_env(name: str, default: int) -> int:
     raw_value = os.getenv(name)
     if raw_value is None:
@@ -61,6 +72,14 @@ def _non_negative_int_env(name: str, default: int) -> int:
     if value < 0:
         raise ValueError(f"{name} must be a non-negative integer; got {value}.")
     return value
+
+_MINILM_MODEL_NAMES = ("all-MiniLM-L6-v2", "sentence-transformers/all-MiniLM-L6-v2")
+
+
+def embedding_model_names(model: str) -> tuple[str, ...]:
+    """Only the shipped MiniLM shorthand and Hub ID are aliases. Check revisions separately."""
+    return _MINILM_MODEL_NAMES if model in _MINILM_MODEL_NAMES else (model,)
+
 
 NOVELTY_THRESHOLD               = 0.35
 TOP_K_COMPARISONS               = 5

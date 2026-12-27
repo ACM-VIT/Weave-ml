@@ -14,6 +14,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     StringConstraints,
     field_validator,
     model_validator,
@@ -21,6 +22,7 @@ from pydantic import (
 
 from contracts.repository_languages import RepositoryLanguageObservation
 from ingestion.lifecycle import RepositoryLifecycleObservation
+from feedback.interactions import validate_first_occurrence
 from feedback.v2_settings import V2FeedbackSettings
 from embedding.vector_contract import validate_diversity_metadata
 from summarization.contracts import CardSummaryArtifact
@@ -223,6 +225,7 @@ class RecommendationRequest(StrictModel):
             raise ValueError("Captured requests require an exact decimal string; ordinary requests require an integer")
         return self
     exclude_repo_ids: list[uuid.UUID] = Field(default_factory=list, max_length=500)
+    candidate_repo_ids: list[uuid.UUID] | None = Field(default=None, max_length=500)
     social_repo_ids: list[uuid.UUID] = Field(default_factory=list, max_length=500)
     social_candidates: list[SocialCandidate] = Field(default_factory=list, max_length=100, json_schema_extra={"uniqueItems": True})
 
@@ -232,10 +235,10 @@ class RecommendationRequest(StrictModel):
         return validate_social_candidates(value)
     context: RecommendationContext
 
-    @field_validator("exclude_repo_ids", "social_repo_ids")
+    @field_validator("exclude_repo_ids", "social_repo_ids", "candidate_repo_ids")
     @classmethod
-    def unique_repository_ids(cls, value: list[uuid.UUID]) -> list[uuid.UUID]:
-        if len(set(value)) != len(value):
+    def unique_repository_ids(cls, value: list[uuid.UUID] | None) -> list[uuid.UUID] | None:
+        if value is not None and len(set(value)) != len(value):
             raise ValueError("repository ID lists must be unique")
         return value
 
@@ -264,6 +267,9 @@ class FeedbackEvent(StrictModel):
         "enum": [event for event in get_args(EventType) if event != "impression"],
     })
     dwell_ms: int | None = None
+    # Omit this field alone for legacy events. Redis deduplication includes
+    # every serialized key, including a null dwell_ms.
+    first_occurrence: StrictBool | None = Field(default=None, exclude_if=lambda value: value is None)
     occurred_at: datetime
 
     @field_validator("feedback_version", mode="before", json_schema_input_type=Annotated[int, Field(ge=1)] | Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]*$")])
@@ -278,9 +284,10 @@ class FeedbackEvent(StrictModel):
         return _utc(value, field_name="occurred_at")
 
     @model_validator(mode="after")
-    def validate_dwell(self):
+    def validate_interaction(self):
         if self.event_type == "impression":
             raise ValueError("impressions are offline-only and must not be sent to ML")
+        validate_first_occurrence(self.event_type, self.first_occurrence)
         if self.event_type == "dwell":
             minimum, maximum = feedback_dwell_bounds()
             if self.dwell_ms is None or not minimum <= self.dwell_ms <= maximum:
@@ -527,6 +534,18 @@ class OnboardingProfile(StrictModel):
                 "profile must include bio, interests, topics, skills, or tech_stack"
             )
         return self
+
+
+class ProfileErasureJob(StrictModel):
+    schema_version: Literal[2]
+    job_id: uuid.UUID
+    user_id: uuid.UUID
+
+
+class ProfileErasureResponse(StrictModel):
+    erased: Literal[True]
+    job_id: uuid.UUID
+    user_id: uuid.UUID
 
 
 class OnboardingJob(StrictModel):

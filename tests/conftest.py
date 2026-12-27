@@ -2,6 +2,10 @@
 
 import os
 import sys
+import shutil
+import subprocess
+import tempfile
+import time
 from pathlib import Path
 from typing import Generator
 from unittest.mock import MagicMock, patch
@@ -11,6 +15,35 @@ import pytest
 # Add project root to path for imports
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
+
+
+@pytest.fixture
+def local_redis():
+    import redis
+
+    executable = shutil.which('redis-server')
+    if executable is None:
+        pytest.skip('local redis-server required')
+    directory = tempfile.TemporaryDirectory(prefix='weave-redis-', dir='/tmp')
+    socket = directory.name + '/redis.sock'
+    process = subprocess.Popen([executable, '--port', '0', '--unixsocket', socket,
+                               '--save', '', '--appendonly', 'no'], stdout=subprocess.DEVNULL)
+    client = redis.Redis(unix_socket_path=socket, decode_responses=True, protocol=2)
+    try:
+        for _ in range(200):
+            try:
+                client.ping()
+                break
+            except redis.ConnectionError:
+                time.sleep(.01)
+        else:
+            raise RuntimeError('owned Redis did not start')
+        yield client
+    finally:
+        client.close()
+        process.terminate()
+        process.wait(timeout=5)
+        directory.cleanup()
 
 
 @pytest.fixture

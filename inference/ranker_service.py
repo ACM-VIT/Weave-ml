@@ -28,7 +28,7 @@ from inference.scoring_provenance import capture_ranker_input
 from inference.preprocessing import (
     FEATURE_DEFAULTS, STANDARDIZED_FEATURE_CLIP, load_scaler_document, transform_dense_features,
 )
-from config import REPOSITORY_EMBEDDING_VERSION
+from config import REPOSITORY_EMBEDDING_VERSION, embedding_model_names
 from utils.deadline import check_deadline
 
 
@@ -36,6 +36,7 @@ logger = logging.getLogger("pipeline.ranker")
 _SHA256_HEX_LENGTH = 64
 _KEYWORD_CACHE_MAX_ELEMENTS = 64
 _KEYWORD_CACHE_MAX_CHARACTERS = 1024
+
 
 class MMoEHeavyRanker(nn.Module):
     def __init__(self, input_dim, num_experts=4):
@@ -265,6 +266,9 @@ class RankerService:
                 expected_embedding_model=expected_embedding_model,
                 expected_embedding_model_revision=expected_embedding_model_revision,
             )
+            # Preserve the serving label in scoring captures after checking identity.
+            if expected_embedding_model and not integrity_errors:
+                self.embedding_model = expected_embedding_model
             self.qualification_errors = tuple(integrity_errors + quality_errors)
             self.qualification_overridden = (
                 manifest.get("production_qualified") is True
@@ -398,7 +402,7 @@ class RankerService:
             elif artifact_sha256.get("scaler_sha256") != normalized:
                 errors.append("scaler_sha256 does not match the scaler artifact")
 
-        if expected_embedding_model and embedding_model != expected_embedding_model:
+        if expected_embedding_model and embedding_model not in embedding_model_names(expected_embedding_model):
             errors.append("embedding_model does not match the serving contract")
         if (
             expected_embedding_model_revision

@@ -76,9 +76,27 @@ def filter_enriched(
                 f"README too thin ({readme_length} chars < {min_readme_chars})"
             )
 
+        # One incompatible source would cause the backend to reject the
+        # entire delivery. Never truncate Markdown or replace a pinned ref.
+        document = getattr(repository, "readme", None)
+        commit = getattr(document, "source_commit", None)
+        if commit and len(commit) != 40 and getattr(document, "base_url", None):
+            reasons.append("unsupported pinned README commit length for backend v2")
+        markdown = getattr(document, "raw_markdown", None)
+        if markdown is None:
+            markdown = payload.get("readme") or ""
+        if "\x00" in markdown:
+            reasons.append("README contains a NUL character unsupported by PostgreSQL")
+        # Express checks JavaScript string length in UTF-16 code units.
+        description = payload.get("description") or ""
+        if len(description) > 5_000 and len(description.encode("utf-16-le")) > 20_000:
+            reasons.append("description exceeds the backend limit of 10,000 UTF-16 units")
+        if len(markdown) > 500_000 and len(markdown.encode("utf-16-le")) > 2_000_000:
+            reasons.append("README exceeds the backend limit of 1,000,000 UTF-16 units")
+
         if not any(
             (
-                bool((payload.get("description") or "").strip()),
+                bool(description.strip()),
                 bool(payload.get("languages")),
                 bool(payload.get("topics")),
             )

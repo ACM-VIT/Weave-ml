@@ -13,7 +13,8 @@ from statistics import median
 from time import perf_counter
 
 from feedback.model_wire import parse_operation
-from tests.test_model_operation_batch import local_redis, CountedRedis, stream, originals
+from tests.conftest import local_redis
+from tests.test_model_operation_batch import CountedRedis, stream, originals
 
 
 def main():

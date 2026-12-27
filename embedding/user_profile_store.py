@@ -13,11 +13,19 @@ from .qdrant_cas import payload_matches, payload_snapshot_filter
 from .vector_contract import (
     FEEDBACK_STATE_REVISION_FIELD,
     USER_PROFILE_COLLECTION_CONTRACT,
+    USER_WRITE_FIELDS,
     canonical_backend_uuid,
-    user_point_id,
     user_point_id,
     validate_embedding_vector,
 )
+
+
+class UserProfileWriteConflict(RuntimeError):
+    """The user snapshot changed before its conditional profile write."""
+
+
+class RetentionReviewRequired(ValueError):
+    """A model journal cannot be discarded by a legacy profile operation."""
 
 
 class QdrantUserProfileStore:
@@ -105,6 +113,43 @@ class QdrantUserProfileStore:
                 f"{vectors.distance}, expected {self._distance()}."
             )
 
+    def erase_user(self, user_id: str) -> None:
+        """Fence late writes with a vectorless point at the retired canonical UUID."""
+        canonical = canonical_backend_uuid(user_id, field_name="user_id")
+        point_id = user_point_id(canonical)
+        previous = self.retrieve_user(canonical)
+        marker = {"account_deleted": True}
+        options: dict[str, Any] = {"update_mode": self.models.UpdateMode.INSERT_ONLY}
+        if previous is not None:
+            payload = dict(previous.payload or {})
+            if "model_policy_sha256" in payload:
+                raise RetentionReviewRequired("ordered model requires retention review")
+            if payload == marker and not previous.vector:
+                return
+            options.update(
+                update_mode=self.models.UpdateMode.UPDATE_ONLY,
+                update_filter=payload_snapshot_filter(
+                    self.models, point_id=point_id, payload=payload,
+                    fields=(*USER_WRITE_FIELDS, "model_policy_sha256"),
+                ),
+            )
+        self.client.upsert(
+            collection_name=self.contract.collection_name,
+            points=[self.models.PointStruct(id=point_id, vector={}, payload=marker)],
+            wait=True, ordering=self.models.WriteOrdering.STRONG, **options,
+        )
+        stored = self.retrieve_user(canonical)
+        if stored is not None and not stored.vector and stored.payload == marker:
+            return
+        if stored is not None and stored.payload != marker:
+            if "model_policy_sha256" in (stored.payload or {}):
+                raise RetentionReviewRequired("ordered model requires retention review")
+            if previous is None or not payload_matches(
+                stored.payload or {}, previous.payload or {}, USER_WRITE_FIELDS,
+            ):
+                raise UserProfileWriteConflict("profile changed during erasure")
+        raise RuntimeError("profile erasure readback failed")
+
     def upsert_user(
         self,
         user_id: str,
@@ -144,13 +189,11 @@ class QdrantUserProfileStore:
             vector,
             payload,
         )
-        compare_fields = (
-            "profile_version",
-            "job_id",
-            "last_feedback_version",
-            "last_feedback_event_id",
-            FEEDBACK_STATE_REVISION_FIELD,
-        )
+        compare_fields = USER_WRITE_FIELDS
+        if "account_deleted" in point.payload or (
+            expected_point is not None and "account_deleted" in (expected_point.payload or {})
+        ):
+            raise ValueError("retired user profiles cannot be written")
         kwargs: dict[str, Any] = {
             "collection_name": self.contract.collection_name,
             "points": [point],

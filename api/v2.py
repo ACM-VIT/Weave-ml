@@ -7,6 +7,7 @@ import copy
 import logging
 import math
 import os
+import re
 import time
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -16,6 +17,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import PlainTextResponse, Response
+from starlette.datastructures import MutableHeaders
 from api.contracts import (
     ModelOperationBatch, ModelOperationResponse, ModelAuthorityRequest, ModelAuthorityResponse,
     ProfileWithdrawalBatch, ProfileWithdrawalResponse, ModelOperationStatusRequest, ModelOperationStatusResponse,
@@ -23,6 +25,7 @@ from api.contracts import (
     RepositoryRefreshResponse, OnboardingResponse,
     FeedbackBatch,
     OnboardingJob,
+    ProfileErasureJob, ProfileErasureResponse,
     RecommendationRequest,
     RepositoryJob,
     RepositoryFeaturePatch,
@@ -47,7 +50,7 @@ from api.health import HealthDiagnostics, HealthSettings
 from api.metrics import record_health_dependency, record_recommendation, render_prometheus
 from config import (
     QDRANT_COLLECTION_NAME, QDRANT_VECTOR_NAME,
-    constant_time_secret_matches, internal_api_header_name,
+    internal_api_secret_matches, internal_api_header_name,
 )
 from embedding.corpus_revision import authority_from_environment
 from retrieval.discovery_cache import DiscoveryRevision
@@ -68,12 +71,13 @@ from embedding.runtime import (
     embedding_runtime_drain_actions,
     user_onboarding_pipeline,
 )
-from embedding.user_profile_store import QdrantUserProfileStore
+from embedding.user_profile_store import (
+    QdrantUserProfileStore, RetentionReviewRequired, UserProfileWriteConflict,
+)
 from embedding.vector_contract import (
     repository_point_id,
     validate_repository_payload,
 )
-from scripts.user_onboarding import UserProfileWriteConflict
 from feedback.v2 import (
     DurableFeedbackProducer,
     FeedbackEnqueueError,
@@ -101,7 +105,7 @@ from ingestion.features import (
     score_code_health,
     trend_velocity as calculate_trend_velocity,
 )
-from retrieval.v2_retriever import QdrantV2Retriever, RetrievalDependencyError
+from retrieval.v2_retriever import MissingUserProfileError, QdrantV2Retriever, RetrievalDependencyError
 from retrieval.runtime import (
     retrieval_runtime_cleanup_actions, retrieval_runtime_drain_actions,
 )
@@ -298,6 +302,7 @@ def _is_temporary_dependency_error(exc: Exception) -> bool:
             OperationGap,
             LockAcquisitionError,
             LockLostError,
+            UserProfileWriteConflict,
             EmbeddingCapacityError,
             RuntimeRetiringError,
         ),
@@ -374,7 +379,7 @@ async def require_internal_secret(
     if not expected:
         raise HTTPException(status_code=503, detail="Internal API secret is not configured.")
     supplied = request.headers.get(internal_api_header_name())
-    if not constant_time_secret_matches(supplied, expected):
+    if not internal_api_secret_matches(supplied):
         raise HTTPException(status_code=401, detail="Invalid or missing internal secret.")
 
 
@@ -1181,6 +1186,8 @@ def _user_job_status(
     job_id: str,
 ) -> tuple[str, int]:
     payload = dict(point.payload or {}) if point is not None else {}
+    if "account_deleted" in payload:
+        raise HTTPException(status_code=410, detail="This profile has been retired.")
     try:
         current = int(payload.get("profile_version") or 0)
     except (TypeError, ValueError) as exc:
@@ -1260,8 +1267,13 @@ def _onboard_user_job(request: OnboardingJob) -> dict[str, Any]:
         ) from exc
 
 
+def _request_retriever(candidate_ids: tuple[str, ...] | None):
+    active = retriever()
+    return active if candidate_ids is None else active.for_candidates(candidate_ids)
+
+
 def _captured_recommendation_job(request: CapturedRequest):
-    return execute_captured_request(retriever(), request)
+    return execute_captured_request(_request_retriever(request.candidate_repo_ids), request)
 
 
 @router.post(
@@ -1282,13 +1294,14 @@ async def generate_recommendations(
         context = request.model_context
         model_context = Context(str(request.user_id), context.session_id, int(context.epoch), context.policy_sha256,
             int(context.minimum_applied_operation_version), int(context.required_profile_version), int(context.as_of_ms))
+    candidate_ids = None if request.candidate_repo_ids is None else tuple(map(str, request.candidate_repo_ids))
     capture_job = None
     if request.scoring_capture is not None:
         options = authorized_capture_options(http_request, request.feed_version)
         capture_job = CapturedRequest(str(request.user_id), str(request.generation_id), request.feed_version,
             request.limit, tuple(str(item) for item in request.exclude_repo_ids),
             tuple(str(item) for item in request.social_repo_ids), tuple(request.social_candidates),
-            request.context.cold_start, request.context.locale, options, model_context)
+            request.context.cold_start, request.context.locale, options, model_context, candidate_ids)
     arguments = (
         str(request.user_id), request.limit,
         [str(item) for item in request.exclude_repo_ids], str(request.generation_id),
@@ -1301,9 +1314,9 @@ async def generate_recommendations(
             http_request, recommendation_timeout_seconds(),
             (lambda: run_recommendation_job(partial(_captured_recommendation_job, capture_job)))
             if capture_job is not None else (lambda: run_recommendation_job(
-                partial(retriever().recommend_batch, *arguments, model_context=model_context)
+                partial(_request_retriever(candidate_ids).recommend_batch, *arguments, model_context=model_context)
             )) if model_context is not None else (lambda: run_recommendation_job(
-                retriever().recommend_batch, *arguments,
+                _request_retriever(candidate_ids).recommend_batch, *arguments,
             )),
         )
     except HTTPException:
@@ -1324,6 +1337,11 @@ async def generate_recommendations(
         raise V2ServiceHTTPException(status_code=503, error_code="SCORING_CAPTURE_UNAVAILABLE", retryable=True,
             detail="Requested scoring capture is unavailable; retry after the provider is ready.",
             headers={"Retry-After": "2"}) from None
+    except MissingUserProfileError:
+        raise V2ServiceHTTPException(
+            status_code=503, error_code="USER_VECTOR_UNAVAILABLE", retryable=True,
+            detail="User profile vector is unavailable.", headers={"Retry-After": "2"},
+        ) from None
     except Exception as exc:
         raise _operation_error(
             "recommendations",
@@ -1476,6 +1494,50 @@ async def refresh_repository(request: RepositoryRefreshJob, http_request: Reques
             "repository_refresh",
             exc,
             request_id=str(http_request.state.request_id),
+        ) from exc
+
+
+async def require_erasure_capability(request: Request) -> None:
+    # This capability is independent of the rotating service authentication keys.
+    from config import constant_time_secret_matches as capability_matches
+
+    name = "x-account-erasure-capability"
+    supplied = request.headers.getlist(name)
+    # Remove all copies before invoking the worker or any downstream handler.
+    del MutableHeaders(raw=request.scope["headers"])[name]
+    expected = os.getenv("ACCOUNT_ERASURE_CAPABILITY", "")
+    if not re.fullmatch(r"[0-9a-f]{64}", expected) or any(
+        capability_matches(os.getenv(key), expected)
+        for key in ("INTERNAL_API_SECRET", "INTERNAL_API_SECRET_PREVIOUS", "SCORING_CAPTURE_CAPABILITY")
+    ):
+        raise HTTPException(status_code=503, detail="Profile erasure is not configured.")
+    if len(supplied) != 1 or not capability_matches(supplied[0], expected):
+        raise HTTPException(status_code=403, detail="Profile erasure is not authorized.")
+
+
+def _erase_profile_job(request: ProfileErasureJob) -> ProfileErasureResponse:
+    user_id = str(request.user_id)
+    with user_vector_lock(producer().redis, user_id, settings=feedback_settings()) as lock:
+        lock.assert_owned()
+        user_profile_store().erase_user(user_id)
+        lock.assert_owned()
+    return ProfileErasureResponse(erased=True, user_id=request.user_id, job_id=request.job_id)
+
+
+@router.post("/users/erase", response_model=ProfileErasureResponse,
+             dependencies=[Depends(require_internal_secret), Depends(require_erasure_capability)])
+async def erase_profile(request: ProfileErasureJob, http_request: Request):
+    """Remove one retired account's profile and permanently fence its UUID."""
+    try:
+        return await run_onboarding_job(_erase_profile_job, request, operation="profile_erasure")
+    except (EmbeddingCapacityError, EmbeddingDeadlineExceeded) as exc:
+        raise HTTPException(status_code=503, detail="Profile erasure capacity unavailable.",
+                            headers={"Retry-After": "2"}) from exc
+    except RetentionReviewRequired as exc:
+        raise HTTPException(status_code=409, detail="Retention review required.") from exc
+    except Exception as exc:
+        raise _operation_error(
+            "profile_erasure", exc, request_id=str(http_request.state.request_id),
         ) from exc
 
 

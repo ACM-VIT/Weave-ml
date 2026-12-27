@@ -27,6 +27,8 @@ class UserFeedbackScheduler:
     Redis pending list, never acknowledged here or retried ahead of earlier work.
     """
 
+    USER_CAPACITY = 2  # One executing and one waiting.
+
     def __init__(self, process: Callable[[Work], bool], *, workers: int, capacity: int):
         if not 1 <= workers <= 16 or not workers <= capacity <= 1000:
             raise ValueError(
@@ -55,16 +57,29 @@ class UserFeedbackScheduler:
         with self._condition:
             return len(self._ids)
 
+    @property
+    def reclaim_capacity(self) -> int:
+        """Slots guaranteed even when every claimed event is for the busiest user."""
+        with self._condition:
+            busiest = max(
+                (len(queue) + int(user_id in self._active)
+                 for user_id, queue in self._queues.items()),
+                default=0,
+            )
+            return min(self.capacity - len(self._ids), self.USER_CAPACITY - busiest)
+
+    def can_admit(self, message_id: str, user_id: str) -> bool:
+        with self._condition:
+            return (
+                not self._closed
+                and message_id not in self._ids
+                and len(self._ids) < self.capacity
+                and len(self._queues.get(user_id, ())) + int(user_id in self._active) < self.USER_CAPACITY
+            )
+
     def submit(self, work: Work) -> bool:
         with self._condition:
-            if (
-                self._closed
-                or work.message_id in self._ids
-                or len(self._ids) >= self.capacity
-            ):
-                return False
-            queue = self._queues.get(work.user_id)
-            if len(queue or ()) + int(work.user_id in self._active) >= 2:
+            if not self.can_admit(work.message_id, work.user_id):
                 return False
             queue = self._queues.setdefault(work.user_id, deque())
             queue.append(work)
@@ -90,7 +105,7 @@ class UserFeedbackScheduler:
                     or (
                         len(self._queues.get(user_id, ()))
                         + int(user_id in self._active)
-                        < 2
+                        < self.USER_CAPACITY
                         and len(self._ids) < self.capacity
                     )
                 )

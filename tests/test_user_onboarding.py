@@ -303,6 +303,15 @@ def test_profile_update_preserves_learned_vector_and_feedback_cursor():
     assert payload["preference_accumulator"] == learned_latent
     assert payload["profile_baseline_vector"] == new_baseline
 
+    # An onboarding retry must never relabel a learned vector from a different encoder.
+    stale = store.retrieve_user(USER_ID)
+    stale.payload["embedding_model"] = "another-owner/all-MiniLM-L6-v2"
+    store.upsert_call = None
+    with pytest.raises(ValueError, match="incompatible"):
+        pipeline.save_to_qdrant(USER_ID, new_baseline, {"profile_version": 4, "job_id": JOB_ID},
+                                expected_point=stale)
+    assert store.upsert_call is None
+
 
 def test_user_store_creates_an_unnamed_collection_and_deterministic_point():
     client = FakeQdrantClient(exists=False)

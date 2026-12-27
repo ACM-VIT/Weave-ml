@@ -1,6 +1,12 @@
-.env
-.env.*
-!.env.example
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.md
+**/.runtime
+**/.ruff_cache
 .git
 .github
 .idea
@@ -22,4 +28,3 @@ tests
 deploy
 docs
 Ranking_Training_module
-ML_PROJECT_REVIEW_CHEAT_SHEET.md

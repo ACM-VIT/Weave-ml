@@ -86,10 +86,10 @@ def main() -> None:
             quality_filter=lambda values, **_: (values, []), indexer=lambda _: [],
             settings=CorpusPipelineSettings(target_count=args.records, max_cycles=1,
                                              checkpoint_path=Path(directory) / 'state.json'),
-            indexing_enabled=False, streaming=args.mode == 'stream')
+            indexing_ownership='backend_outbox', streaming=args.mode == 'stream')
         report = pipeline.run(limit=args.records, batch_size=15, workers=4, min_readme_chars=1)
     elapsed = time.perf_counter() - started
-    assert report.persisted == args.records
+    assert report.persisted == report.backend_handoffs == args.records
     print(json.dumps(dict(mode=args.mode, records=args.records, readme_chars=args.readme_chars,
         first_persist_seconds=first_persist, enriched_at_first_persist=acquired_at_first_persist,
         duration_seconds=elapsed, records_per_second=args.records / elapsed,

@@ -20,11 +20,12 @@ from config import (
 from embedding.embeddings import aggregate_vectors
 from embedding.repository_embedding import SUPPORTED_REPOSITORY_EMBEDDING_DIMS
 from embedding.tower_cache import TowerEmbeddingCache
-from embedding.user_profile_store import QdrantUserProfileStore
+from embedding.user_profile_store import QdrantUserProfileStore, UserProfileWriteConflict
 from embedding.vector_contract import (
     FEEDBACK_STATE_REVISION_FIELD,
     USER_PROFILE_COLLECTION_CONTRACT,
     canonical_backend_uuid,
+    compatible_profile_encoder,
     validate_embedding_vector,
 )
 from utils.deadline import check_deadline
@@ -54,10 +55,6 @@ _FEEDBACK_PAYLOAD_KEYS = {
 }
 
 _EXPECTED_USER_NOT_SUPPLIED = object()
-
-
-class UserProfileWriteConflict(RuntimeError):
-    """The user snapshot changed before its conditional profile write."""
 
 
 def _is_feedback_payload_key(key: str) -> bool:
@@ -311,6 +308,8 @@ class UserOnboardingPipeline:
 
         stored_vector = normalized
         if existing and _has_feedback_state(existing_payload):
+            if not compatible_profile_encoder(existing_payload, self.model_name, EMBEDDING_MODEL_REVISION):
+                raise ValueError("stored feedback has an incompatible profile encoder")
             stored_vector = _stored_vector(existing)
             for key in existing_payload:
                 if _is_feedback_payload_key(key):

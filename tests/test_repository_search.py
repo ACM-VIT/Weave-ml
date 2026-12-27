@@ -1,3 +1,4 @@
+from contextlib import closing
 import uuid
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -14,7 +15,7 @@ from api.runtime import ServiceDeadlineExceeded
 from api.v2 import router
 from config import REPOSITORY_EMBEDDING_DIM, QDRANT_VECTOR_NAME
 from retrieval.v2_retriever import QdrantV2Retriever
-from tests.test_v2_retrieval import _repository_payload
+from tests.test_v2_retrieval import _repository_payload, _user_payload
 
 
 def request(**overrides):
@@ -95,6 +96,37 @@ def test_semantic_search_local_qdrant_filters_and_no_canonical_data():
     assert dependency["outcome"] == "ok"
 
     client.close()
+
+
+@pytest.mark.parametrize("runtime, stored", [
+    ("all-MiniLM-L6-v2", "sentence-transformers/all-MiniLM-L6-v2"),
+    ("sentence-transformers/all-MiniLM-L6-v2", "all-MiniLM-L6-v2"),
+])
+def test_pinned_minilm_profiles_and_search_survive_encoder_alias_change(monkeypatch, runtime, stored):
+    monkeypatch.setattr("retrieval.v2_retriever.REPOSITORY_EMBEDDING_MODEL", runtime)
+    vector = [1.0] + [0.0] * (REPOSITORY_EMBEDDING_DIM - 1)
+    viewer = str(uuid.uuid4())
+    with closing(QdrantClient(":memory:")) as client:
+        retriever = QdrantV2Retriever(client=client, heavy_ranker_enabled=False)
+        profile = SimpleNamespace(id=viewer, vector=vector, payload=_user_payload(embedding_model=stored))
+        assert retriever._profile_from_points(viewer, [profile])[0] == vector
+        profile.payload["embedding_model_revision"] = "0" * 40
+        assert retriever._profile_from_points(viewer, [profile])[0] is None
+
+        client.create_collection(retriever.repository_collection, vectors_config={
+            QDRANT_VECTOR_NAME: models.VectorParams(size=len(vector), distance=models.Distance.COSINE),
+        })
+        points = []
+        for mismatch in ({}, {"embedding_model_revision": "0" * 40},
+                         {"embedding_model": "another-owner/all-MiniLM-L6-v2"},
+                         {"model_version": "another-owner/all-MiniLM-L6-v2"}):
+            repo_id = str(uuid.uuid4())
+            payload = _repository_payload(repo_id, embedding_model=stored, model_version=stored)
+            payload.update(mismatch)
+            points.append(models.PointStruct(id=repo_id, vector={QDRANT_VECTOR_NAME: vector}, payload=payload))
+        client.upsert(retriever.repository_collection, points)
+        result = search_repositories(request(), retriever, SimpleNamespace(embed_text=lambda text: vector))
+        assert [item["repo_id"] for item in result["items"]] == [points[0].id]
 
 
 @pytest.mark.slow

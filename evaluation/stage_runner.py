@@ -93,8 +93,8 @@ class FrozenSnapshot(StrictModel):
         separated = bool(self.request_exclusions or self.model_exclusions)
         if separated and (set(self.request_exclusions) != set(by_profile) or set(self.model_exclusions) != set(by_profile)):
             raise ValueError('separate exclusion channels require every frozen profile')
-        from config import EMBEDDING_MODEL_REVISION, REPOSITORY_EMBEDDING_MODEL, REPOSITORY_EMBEDDING_VERSION
-        if (embedding.model != REPOSITORY_EMBEDDING_MODEL or embedding.revision != EMBEDDING_MODEL_REVISION
+        from config import EMBEDDING_MODEL_REVISION, REPOSITORY_EMBEDDING_MODEL, REPOSITORY_EMBEDDING_VERSION, embedding_model_names
+        if (embedding.model not in embedding_model_names(REPOSITORY_EMBEDDING_MODEL) or embedding.revision != EMBEDDING_MODEL_REVISION
                 or embedding.dimension != 384 or embedding.pooling != 'mean'
                 or embedding.query_prompt or embedding.document_prompt or embedding.recipe != REPOSITORY_EMBEDDING_VERSION):
             raise ValueError('frozen vectors must identify the serving embedding recipe/model/revision')
@@ -270,7 +270,8 @@ def execute_snapshot(snapshot: FrozenSnapshot, artifact_dir: Path, *, treatment=
         raise ValueError('requested frozen artifact identity does not match files')
     ranker=RankerService(model_path=str(artifact_dir/'heavy_ranker.pt'),scaler_path=str(artifact_dir/'feature_scaler.json'),
         manifest_path=str(artifact_dir/'model_manifest.json'), require_production_manifest=True, device='cpu')
-    if (ranker.embedding_model!=snapshot.bundle.embedding.model or ranker.embedding_model_revision!=snapshot.bundle.embedding.revision
+    from config import embedding_model_names
+    if (ranker.embedding_model not in embedding_model_names(snapshot.bundle.embedding.model) or ranker.embedding_model_revision!=snapshot.bundle.embedding.revision
             or ranker.embedding_version!=snapshot.bundle.embedding.recipe):
         raise ValueError('loaded ranker embedding identity differs from frozen vectors')
     if ranker.loaded_artifact_sha256!=before:

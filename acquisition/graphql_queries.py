@@ -7,16 +7,22 @@ README_CANDIDATES = (
     # Match GitHub's display precedence: .github/, repository root, then docs/.
     ("readmeGithub1", ".github/README.md"),
     ("readmeGithub2", ".github/readme.md"),
+    ("readmeGithub6", ".github/Readme.md"),
+    ("readmeGithub7", ".github/README.MD"),
     ("readmeGithub3", ".github/README.rst"),
     ("readmeGithub4", ".github/README.txt"),
     ("readmeGithub5", ".github/README"),
     ("readme1", "README.md"),
     ("readme2", "readme.md"),
+    ("readme6", "Readme.md"),
+    ("readme7", "README.MD"),
     ("readme3", "README.rst"),
     ("readme4", "README.txt"),
     ("readme5", "README"),
     ("readmeDocs1", "docs/README.md"),
     ("readmeDocs2", "docs/readme.md"),
+    ("readmeDocs6", "docs/Readme.md"),
+    ("readmeDocs7", "docs/README.MD"),
     ("readmeDocs3", "docs/README.rst"),
     ("readmeDocs4", "docs/README.txt"),
     ("readmeDocs5", "docs/README"),
@@ -104,6 +110,7 @@ def build_batch_metadata_query(repos: list[tuple[str, str]], *, projection: str 
     defaultBranchRef {{
       name
       target {{
+        oid
         ... on Commit {{
           history(first: 10) {{ nodes {{ committedDate }} }}
         }}
@@ -118,25 +125,16 @@ def build_batch_metadata_query(repos: list[tuple[str, str]], *, projection: str 
 
 
 # Fetches only the README for one repo — called individually after batch metadata
+_README_TEXT_FIELDS = "\n".join(
+    f'    {alias}: object(expression: "HEAD:{path}") {{ ... on Blob {{ text }} }}'
+    for alias, path in README_CANDIDATES
+)
+
 GET_README_QUERY = """
 query GetReadme($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
     defaultBranchRef { name }
-    readmeGithub1: object(expression: "HEAD:.github/README.md") { ... on Blob { text } }
-    readmeGithub2: object(expression: "HEAD:.github/readme.md") { ... on Blob { text } }
-    readmeGithub3: object(expression: "HEAD:.github/README.rst") { ... on Blob { text } }
-    readmeGithub4: object(expression: "HEAD:.github/README.txt") { ... on Blob { text } }
-    readmeGithub5: object(expression: "HEAD:.github/README") { ... on Blob { text } }
-    readme1: object(expression: "HEAD:README.md") { ... on Blob { text } }
-    readme2: object(expression: "HEAD:readme.md") { ... on Blob { text } }
-    readme3: object(expression: "HEAD:README.rst") { ... on Blob { text } }
-    readme4: object(expression: "HEAD:README.txt") { ... on Blob { text } }
-    readme5: object(expression: "HEAD:README")     { ... on Blob { text } }
-    readmeDocs1: object(expression: "HEAD:docs/README.md") { ... on Blob { text } }
-    readmeDocs2: object(expression: "HEAD:docs/readme.md") { ... on Blob { text } }
-    readmeDocs3: object(expression: "HEAD:docs/README.rst") { ... on Blob { text } }
-    readmeDocs4: object(expression: "HEAD:docs/README.txt") { ... on Blob { text } }
-    readmeDocs5: object(expression: "HEAD:docs/README") { ... on Blob { text } }
+""" + _README_TEXT_FIELDS + """
   }
 }
 """
@@ -217,82 +215,7 @@ query GetRepository($owner: String!, $name: String!) {
       }
     }
 
-    readmeGithub1: object(expression: "HEAD:.github/README.md") {
-      ... on Blob {
-        text
-      }
-    }
-    readmeGithub2: object(expression: "HEAD:.github/readme.md") {
-      ... on Blob {
-        text
-      }
-    }
-    readmeGithub3: object(expression: "HEAD:.github/README.rst") {
-      ... on Blob {
-        text
-      }
-    }
-    readmeGithub4: object(expression: "HEAD:.github/README.txt") {
-      ... on Blob {
-        text
-      }
-    }
-    readmeGithub5: object(expression: "HEAD:.github/README") {
-      ... on Blob {
-        text
-      }
-    }
-
-    readme1: object(expression: "HEAD:README.md") {
-      ... on Blob {
-        text
-      }
-    }
-    readme2: object(expression: "HEAD:readme.md") {
-      ... on Blob {
-        text
-      }
-    }
-    readme3: object(expression: "HEAD:README.rst") {
-      ... on Blob {
-        text
-      }
-    }
-    readme4: object(expression: "HEAD:README.txt") {
-      ... on Blob {
-        text
-      }
-    }
-    readme5: object(expression: "HEAD:README") {
-      ... on Blob {
-        text
-      }
-    }
-    readmeDocs1: object(expression: "HEAD:docs/README.md") {
-      ... on Blob {
-        text
-      }
-    }
-    readmeDocs2: object(expression: "HEAD:docs/readme.md") {
-      ... on Blob {
-        text
-      }
-    }
-    readmeDocs3: object(expression: "HEAD:docs/README.rst") {
-      ... on Blob {
-        text
-      }
-    }
-    readmeDocs4: object(expression: "HEAD:docs/README.txt") {
-      ... on Blob {
-        text
-      }
-    }
-    readmeDocs5: object(expression: "HEAD:docs/README") {
-      ... on Blob {
-        text
-      }
-    }
+""" + _README_TEXT_FIELDS + """
 
     stargazers(last: 100) {
       edges {

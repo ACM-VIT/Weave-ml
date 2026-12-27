@@ -113,6 +113,29 @@ def test_repository_record_keeps_source_and_backend_identity_fields_separate():
     )
 
 
+def test_corpus_isolates_unsupported_sources_before_batch_delivery():
+    from main import filter_enriched
+
+    def pinned(length, markdown):
+        source = _source(readme=markdown)
+        source.payload["readme_length"] = len(markdown)
+        source.readme.source_commit = "a" * length
+        source.readme.base_url = f"https://raw.githubusercontent.com/owner/repo/{source.readme.source_commit}/"
+        return source
+
+    valid = pinned(40, "x" * 200)
+    valid.payload["description"] = "🎯" * 5_000
+    long_description = pinned(40, "x" * 200)
+    long_description.payload["description"] = valid.payload["description"] + "x"
+    unsupported = pinned(64, "x" * 200)
+    nul = pinned(40, "x" * 200 + "\0")
+    oversized = pinned(40, "🎯" * 500_001)
+    accepted, dropped = filter_enriched([valid, unsupported, nul, oversized, long_description])
+    assert accepted == [valid]
+    assert [row for row, _ in dropped] == [unsupported, nul, oversized, long_description]
+    assert repository_upsert_record(accepted[0])["readme_base_url"] == valid.readme.base_url
+
+
 def test_repository_record_normalizes_confirmed_readme_absence_to_null():
     source = _source(readme="")
 
@@ -617,3 +640,65 @@ def test_provider_language_observation_is_optional_bounded_and_strict():
     assert len(RepositorySource(**{**value, "language_breakdown": distinct[:100]}).language_breakdown) == 100
     with pytest.raises(ValidationError):
         RepositorySource(**{**value, "language_breakdown": distinct})
+
+
+def test_empty_default_branch_and_watchers_do_not_fabricate_stars_or_commits():
+    from acquisition.repository_enricher import RepositoryEnricher
+
+    data = dict(nameWithOwner="owner/empty", databaseId=123, id="R_empty",
+                owner={"login": "owner", "databaseId": 456, "__typename": "Organization"}, repositoryTopics={"nodes": []},
+                languages={"edges": [], "totalSize": 0}, defaultBranchRef=None,
+                stargazerCount=0, watchers={"totalCount": 8})
+    enriched = RepositoryEnricher(graphql_client=object())._process_graphql_data(data, None, None, readme_text="")
+    record = repository_upsert_record(enriched)
+    assert record["star_count"] == 0
+    assert not record.get("recent_commits")
+    assert record["primary_language"] is None
+    assert "readme_to_codebase_ratio" not in record
+
+    data.update(stargazerCount=10000, defaultBranchRef={"target": {"history": {
+        "nodes": [{"committedDate": "2026-01-01T00:00:00Z"}] * 10,
+    }}}, languages={"totalSize": 1000000, "edges": [{"size": 102400, "node": {"name": "Rust"}}]})
+    client = SimpleNamespace(
+        get_repositories_batch=lambda *a, **kw: {"owner/empty": data},
+        get_readme=lambda *a: "abc " * 120,
+    )
+    populated, = RepositoryEnricher(graphql_client=client).get_repositories_batch(["owner/empty"])
+    observed = repository_upsert_record(populated)
+    assert observed["owner_kind"] == "organization"
+    assert observed["readme_to_codebase_ratio"] == round(populated.readme.readme_length / 1000000, 8)
+    assert not {"delta_3d", "delta_7d", "delta_30d"}.intersection(observed)
+
+
+def test_large_import_retains_rejection_cooldowns_across_restart(tmp_path):
+    from acquisition.checkpoint import CorpusCheckpoint
+
+    path = tmp_path / "resume.json"
+    checkpoint = CorpusCheckpoint(path)
+    with checkpoint.session():
+        for i in range(1001):
+            checkpoint.record_rejection(f"Team/p{i}", ["no README"])
+        checkpoint.add_pending_persistence(["Team/retry"])
+        checkpoint.save()
+    resumed = CorpusCheckpoint(path)
+    assert len(resumed.excluded_names()) == 1002
+    resumed.clear_rejection("TEAM/P0")
+    assert len(resumed.excluded_names()) == 1001
+    assert resumed.pending_persistence == ["Team/retry"]
+
+
+def test_checkpoint_save_expires_old_rejections_below_capacity(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from acquisition.checkpoint import CorpusCheckpoint
+
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    path = tmp_path / "resume.json"
+    checkpoint = CorpusCheckpoint(path, clock=lambda: now)
+    checkpoint.record_rejection("Team/expired", ["no README"])
+    checkpoint.add_pending_persistence(["Team/retry"])
+    checkpoint.save()
+    now += timedelta(days=31)
+    checkpoint.record_rejection("Team/fresh", ["no README"])
+    checkpoint.save()
+    assert list(json.loads(path.read_text())["rejected"]) == ["team/fresh"]
+    assert CorpusCheckpoint(path, clock=lambda: now).pending_persistence == ["Team/retry"]

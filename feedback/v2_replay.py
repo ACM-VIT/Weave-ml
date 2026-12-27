@@ -14,7 +14,8 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from .v2 import FeedbackStreamFullError, _redis_client
+from .interactions import validate_first_occurrence
+from .v2 import FeedbackStreamFullError, _decode_feedback_fields, _redis_client
 from .v2_settings import V2FeedbackSettings
 
 
@@ -26,6 +27,7 @@ _EVENT_FIELDS = {
     "feedback_version",
     "event_type",
     "dwell_ms",
+    "first_occurrence",
     "occurred_at",
 }
 
@@ -110,6 +112,7 @@ class DeadLetterReplayer:
 
     @staticmethod
     def _event(payload: Mapping[str, Any]) -> dict[str, str]:
+        validate_first_occurrence(payload.get("event_type", ""), _decode_feedback_fields(payload).get("first_occurrence"))
         event = {
             field: str(payload[field])
             for field in _EVENT_FIELDS

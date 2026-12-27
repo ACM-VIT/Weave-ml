@@ -16,6 +16,7 @@ from config import (
     STABLE_METADATA_EMBEDDING_VERSION,
     TOKEN_SECTION_EMBEDDING_VERSION,
     ZERO_RECENCY_EMBEDDING_VERSION,
+    embedding_model_names,
 )
 from summarization.contracts import CardSummaryArtifact
 from summarization.pipeline import CardSummaryPipeline
@@ -266,8 +267,10 @@ class RepositoryEmbeddingPipeline:
                 max_seq_length=max_seq_length,
             )
         else:
+            # Keep the original V2 source identity across both MiniLM spellings.
+            model = self.config.model_name
             source_hash = source_fingerprint(
-                self.config.model_name,
+                embedding_model_names(model)[0] if self.config.version == "repo-embedding-v2" else model,
                 self.config.version,
                 readme_text,
                 metadata_text,

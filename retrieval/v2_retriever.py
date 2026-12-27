@@ -15,13 +15,16 @@ import uuid
 from collections.abc import Mapping
 from concurrent.futures import Future
 from contextlib import nullcontext
+from copy import copy
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
+import numpy as np
 from qdrant_client import QdrantClient
 from qdrant_client.http import models
+from retrieval.interest_ranking import precompute_interest_vectors, fuse_relevance
 
 from config import (
     EMBEDDING_MODEL_REVISION,
@@ -35,6 +38,7 @@ from config import (
     REPOSITORY_EMBEDDING_MODEL,
     REPOSITORY_EMBEDDING_VERSION,
     REPOSITORY_FEATURE_SPEC_VERSION,
+    embedding_model_names,
 )
 from embedding.vector_contract import (
     REPOSITORY_DISCOVERY_CHANNELS,
@@ -56,7 +60,7 @@ from retrieval.candidate_vectors import InlineCandidateSnapshots
 from retrieval.config import DISCOVERY_LIMIT, TOTAL_CANDIDATE_POOL
 from retrieval.discovery_cache import DiscoveryRevision, PoolLease, SharedDiscoveryCache
 from retrieval.metrics import record_candidate_read
-from retrieval.runtime import RetrievalWork, validate_retrieval_runtime
+from retrieval.runtime import RetrievalWork, run_retrieval_io, validate_retrieval_runtime
 from retrieval.social_candidates import (
     SocialCandidate, SocialPolicy, lookup_social_ids, select_social_candidates,
 )
@@ -159,6 +163,10 @@ class RetrievalDependencyError(RuntimeError):
     """Raised when no bounded retrieval channel can reach Qdrant."""
 
 
+class MissingUserProfileError(RetrievalDependencyError):
+    """A successful lookup confirmed that the requested profile does not exist."""
+
+
 @dataclass(frozen=True, slots=True)
 class RankedRepository:
     repo_id: str
@@ -233,6 +241,16 @@ class _DiscoveryPlan:
 class QdrantV2Retriever:
     """V2 candidate retrieval plus fail-safe heavy-ranker serving."""
 
+    _candidate_ids: frozenset[str] | None = None
+
+    def for_candidates(self, ids: tuple[str, ...]) -> QdrantV2Retriever:
+        # Keep the connection pool, ranker and synchronized metrics shared.
+        # Never share a viewer's SQL window through the discovery cache.
+        scoped = copy(self)
+        scoped._candidate_ids = frozenset(ids)
+        scoped._discovery_revision_provider = None
+        return scoped
+
     def __init__(
         self,
         *,
@@ -288,6 +306,7 @@ class QdrantV2Retriever:
         self.app_env = os.getenv("APP_ENV", "development").strip().casefold()
         if assembler is None:
             assembler = FeedAssemblySystem(
+                interleave_exploration=self._boolean_env("V2_INTERLEAVE_EXPLORATION", default=False),
                 explore_fraction=self._float_env(
                     "V2_EXPLORATION_FRACTION", default=1 / 3, minimum=0.0, maximum=0.5
                 ),
@@ -299,6 +318,7 @@ class QdrantV2Retriever:
         self.hybrid_model_version = os.getenv("ML_MODEL_VERSION", "qdrant-hybrid-v2")
         self.embedding_version = REPOSITORY_EMBEDDING_VERSION
         self.embedding_model = REPOSITORY_EMBEDDING_MODEL
+        self.embedding_model_names = embedding_model_names(self.embedding_model)
         self.embedding_model_revision = os.getenv(
             "EMBEDDING_MODEL_REVISION", EMBEDDING_MODEL_REVISION
         ).strip()
@@ -480,6 +500,63 @@ class QdrantV2Retriever:
 
         # Compatibility for callers that inspect the configured primary model.
         self.model_version = self.heavy_model_version or self.hybrid_model_version
+        self._catalog_direction = None
+        self._interest_vectors = None
+        self._project_query = self._boolean_env("V2_FEED_RELEVANCE", default=False)
+        policy = os.getenv("V2_FEED_RANKING_POLICY", "heavy").strip()
+        if policy not in {"heavy", "fusion-v1", "interests-v1"}:
+            raise ValueError("Unknown V2_FEED_RANKING_POLICY")
+        if self._project_query and policy != "heavy":
+            raise ValueError("V2_FEED_RELEVANCE cannot be combined with a new ranking policy")
+        self.ranking_policy = "projected-fusion-v1" if self._project_query else policy
+        self.feed_relevance_enabled = self.ranking_policy != "heavy"
+        if self.feed_relevance_enabled and (
+            not self.heavy_ranker_required or self.max_candidates > TOTAL_CANDIDATE_POOL
+        ):
+            raise ValueError("Feed relevance requires strict heavy ranking and a bounded pool")
+
+    def warm_feed_relevance(self) -> None:
+        """Estimate common repository content once, independently of any viewer."""
+        if self.ranking_policy == "interests-v1" and self._interest_vectors is None:
+            self._interest_vectors = precompute_interest_vectors()
+        if not self._project_query or self._catalog_direction is not None:
+            return
+        sample_size = 256
+        points, _ = self.client.scroll(
+            collection_name=self.repository_collection,
+            scroll_filter=self._eligible_filter(),
+            limit=sample_size,
+            with_payload=_REPOSITORY_RETRIEVAL_PAYLOAD_FIELDS,
+            with_vectors=[QDRANT_VECTOR_NAME],
+            **qdrant_timeout(self.qdrant_timeout_seconds),
+        )
+        vectors = [
+            candidate.vector for point in points
+            if (candidate := self._eligible_repository_point(point)) is not None
+        ]
+        if len(vectors) != sample_size:
+            raise RetrievalDependencyError("Feed relevance needs 256 compatible repository vectors")
+        mean = np.mean(vectors, axis=0)
+        length = np.linalg.norm(mean)
+        if not np.isfinite(length) or length < 1e-6:
+            raise RetrievalDependencyError("Invalid catalog direction")
+        self._catalog_direction = mean / length
+
+    def _semantic_query(self, vector: list[float]) -> list[float]:
+        # Remove only the shared component for nearest-neighbor lookup. The
+        # ranker, capture and feedback must all see the original user vector.
+        direction = self._catalog_direction
+        if direction is None:
+            return vector
+        query = np.asarray(vector)
+        residual = query - (query @ direction) * direction
+        length = np.linalg.norm(residual)
+        return (residual / length).tolist() if length > 1e-6 else vector
+
+    def _ranking_ready(self) -> bool:
+        if self._project_query:
+            return self._catalog_direction is not None
+        return self.ranking_policy != "interests-v1" or bool(self._interest_vectors)
 
     @staticmethod
     def _boolean_env(name: str, *, default: bool) -> bool:
@@ -568,7 +645,7 @@ class QdrantV2Retriever:
         return list(value)
 
     def _eligible_filter(
-        self, *, exclude_repo_ids: set[str | int] | None = None
+        self, *, exclude_repo_ids: set[str | int] | None = None, global_catalog: bool = False
     ) -> models.Filter:
         # Filtering in Qdrant happens before the retrieval limit is applied, so
         # stale pre-contract points cannot crowd valid backend repositories out.
@@ -589,7 +666,7 @@ class QdrantV2Retriever:
             ),
             models.FieldCondition(
                 key="embedding_model",
-                match=models.MatchValue(value=self.embedding_model),
+                match=models.MatchAny(any=list(self.embedding_model_names)),
             ),
             models.FieldCondition(
                 key="embedding_version",
@@ -599,7 +676,7 @@ class QdrantV2Retriever:
             ),
             models.FieldCondition(
                 key="model_version",
-                match=models.MatchValue(value=self.embedding_model),
+                match=models.MatchAny(any=list(self.embedding_model_names)),
             ),
             models.FieldCondition(
                 key="feature_spec_version",
@@ -613,6 +690,8 @@ class QdrantV2Retriever:
                     match=models.MatchValue(value=self.embedding_model_revision),
                 )
             )
+        if self._candidate_ids is not None and not global_catalog:
+            must.append(models.HasIdCondition(has_id=sorted(self._candidate_ids)))
         # The store uses canonical backend UUIDs as point IDs, and
         # _canonical_id rejects points whose payload and point ID disagree.
         # Exclude history before *every* channel's bounded selection so a
@@ -640,6 +719,8 @@ class QdrantV2Retriever:
         require_vector: bool = True,
     ) -> _EligibleRepositoryPoint | None:
         point_id = str(getattr(point, "id", ""))
+        if self._candidate_ids is not None and point_id not in self._candidate_ids:
+            return None
         cache_key = (point_id, require_vector)
         if cache is not None and cache_key in cache:
             return cache[cache_key]
@@ -663,7 +744,7 @@ class QdrantV2Retriever:
                 raise ValueError("content version is below the serving minimum")
             if int(payload.get("embedding_dim", 0)) != self.embedding_dim:
                 raise ValueError("embedding dimension is incompatible")
-            if str(payload.get("embedding_model")) != self.embedding_model:
+            if payload.get("embedding_model") not in self.embedding_model_names:
                 raise ValueError("embedding model is incompatible")
             if revision is None and self.allow_missing_embedding_revision:
                 pass
@@ -672,7 +753,7 @@ class QdrantV2Retriever:
             embedding_version = str(payload.get("embedding_version") or "")
             if embedding_version not in self.compatible_embedding_versions:
                 raise ValueError("embedding version is incompatible")
-            if str(payload.get("model_version")) != self.embedding_model:
+            if payload.get("model_version") not in self.embedding_model_names:
                 raise ValueError("repository model version is incompatible")
 
             if (
@@ -724,7 +805,8 @@ class QdrantV2Retriever:
             collection_name=self.user_collection,
             ids=[user_point_id(user_id)],
             with_vectors=True,
-            with_payload=_USER_RETRIEVAL_PAYLOAD_FIELDS,
+            with_payload=([*_USER_RETRIEVAL_PAYLOAD_FIELDS, "last_feedback_version"]
+                          if self.ranking_policy == "interests-v1" else _USER_RETRIEVAL_PAYLOAD_FIELDS),
             **qdrant_timeout(self.qdrant_timeout_seconds),
         )
 
@@ -766,7 +848,7 @@ class QdrantV2Retriever:
             if payload_dim is not None and int(payload_dim) != self.embedding_dim:
                 raise ValueError("user profile embedding dimension is incompatible")
             payload_model = payload.get("embedding_model")
-            if payload_model is not None and str(payload_model) != self.embedding_model:
+            if payload_model is not None and payload_model not in self.embedding_model_names:
                 raise ValueError("user profile embedding model is incompatible")
             payload_revision = payload.get("embedding_model_revision")
             if (
@@ -1536,6 +1618,47 @@ class QdrantV2Retriever:
         )
         return score, source
 
+    def _catalog_exhausted(self, excluded: set[str], budget: _CandidateReadBudget) -> bool:
+        # Neither ANN nor ordered discovery can prove that every eligible ID
+        # was seen. Check one complete, ID-only page, within the same budget.
+        minimum = max(1, self.minimum_eligible_repositories)
+        if self._candidate_ids is not None:
+            # Only an explicitly empty SQL window proves exhaustion. Missing
+            # or incompatible vectors for a nonempty window are retryable.
+            if self._candidate_ids:
+                return False
+            try:
+                result = run_retrieval_io("semantic", lambda: self.client.count(
+                    collection_name=self.repository_collection,
+                    count_filter=self._eligible_filter(global_catalog=True),
+                    exact=True, **qdrant_timeout(self.qdrant_timeout_seconds),
+                ))
+                return result.count >= minimum
+            except CooperativeDeadlineExceeded:
+                raise
+            except Exception as exc:
+                raise RetrievalDependencyError("Cannot verify eligible catalog minimum") from exc
+        if len(excluded) < minimum:
+            return False
+        limit = budget.reserve(len(excluded))
+        if limit < minimum:
+            return False
+        try:
+            points, next_offset = run_retrieval_io("semantic", lambda: self.client.scroll(
+                collection_name=self.repository_collection,
+                scroll_filter=self._eligible_filter(),
+                limit=limit,
+                with_payload=False,
+                with_vectors=False,
+                **qdrant_timeout(self.qdrant_timeout_seconds),
+            ))
+        except CooperativeDeadlineExceeded:
+            raise
+        except Exception as exc:
+            raise RetrievalDependencyError("Cannot confirm catalog exhaustion") from exc
+        ids = _read_point_ids(points)
+        return next_offset is None and minimum <= len(ids) == len(points) and ids <= excluded
+
     def _heavy_rank(
         self,
         *,
@@ -1731,10 +1854,21 @@ class QdrantV2Retriever:
         model_context=None,
     ) -> RecommendationBatch:
         check_deadline()
+        if not self._ranking_ready():
+            raise RetrievalDependencyError("Feed relevance warmup is incomplete")
         effective_input = None
         def decode_profile(points):
             nonlocal effective_input
             if model_context is None:
+                # Only an empty point lookup permits the backend to consider
+                # onboarding repair. Invalid or unreadable state must stay fenced.
+                if (self.heavy_ranker_required and heavy_selected and self.ranker is not None
+                        and scoring_capture is None and isinstance(points, list) and not points):
+                    self._record_ranking_result(
+                        heavy_selected=True, ranker_applied=False,
+                        fallback_code="USER_VECTOR_UNAVAILABLE", served=False,
+                    )
+                    raise MissingUserProfileError(_FALLBACK_MESSAGES["USER_VECTOR_UNAVAILABLE"])
                 return self._profile_from_points(user_id, points)
             from feedback.model_runtime import model_runtime
             from feedback.model_serving import owned_input
@@ -1764,6 +1898,8 @@ class QdrantV2Retriever:
         lifecycle_social = self.lifecycle_policy == POLICY_VERSION
         lookup_policy = replace(social_policy, max_lookup=100) if lifecycle_social else social_policy
         social_ids = lookup_social_ids(social_rows, lookup_policy, excluded)
+        if self._candidate_ids is not None:
+            social_ids = [repo_id for repo_id in social_ids if repo_id in self._candidate_ids]
         social_read_limit = 0
         if social_policy.injects and social_ids:
             social_read_limit = budget.reserve(len(social_ids))
@@ -1835,7 +1971,7 @@ class QdrantV2Retriever:
                 if user_vector:
                     try:
                         semantic = self._semantic(
-                            user_vector, max(limit * 5, 100), eligibility_cache,
+                            self._semantic_query(user_vector), max(limit * 5, 100), eligibility_cache,
                             include_vectors=inline_vectors, exclude_repo_ids=excluded,
                             minimum_candidates=limit, budget=budget,
                             work=work,
@@ -2080,6 +2216,22 @@ class QdrantV2Retriever:
                     ranked=hybrid_ranked, metadata=metadata, vectors=vectors,
                 )
         if self.heavy_ranker_required and heavy_ranked is None:
+            if (
+                fallback_code == "NO_ELIGIBLE_CANDIDATES" and scoring_capture is None
+                and not candidates
+                and all(not f.cancelled() and f.exception() is None for f in work.futures)
+                and self._catalog_exhausted(excluded, budget)
+            ):
+                from feedback.model_serving import input_identity
+                self._record_ranking_result(
+                    heavy_selected=True, ranker_applied=False, fallback_code=None, served=False,
+                )
+                return RecommendationBatch(
+                    items=[], model_version=self.model_version, embedding_version="none",
+                    served_ranker="heavy", heavy_ranker_selected=True, ranker_applied=False,
+                    retrieval_mode=retrieval_mode,
+                    model_context=None if effective_input is None else input_identity(effective_input),
+                )
             self._record_ranking_result(
                 heavy_selected=heavy_selected,
                 ranker_applied=False,
@@ -2094,6 +2246,15 @@ class QdrantV2Retriever:
             raise RetrievalDependencyError("Requested scoring capture requires actual compatible heavy scoring")
         ranker_applied = heavy_ranked is not None
         ranked = heavy_ranked if heavy_ranked is not None else hybrid_ranked
+        if ranker_applied and self.feed_relevance_enabled:
+            # Both the backend and the applied profile must agree about cold start.
+            version = user_profile.get("last_feedback_version")
+            use_interests = (cold_start and model_context is None and self._interest_vectors is not None
+                             and type(version) is int and version == 0)
+            ranked = fuse_relevance(
+                ranked, profile=user_profile if use_interests else None,
+                vectors=vectors, interest_vectors=self._interest_vectors,
+            )
         ranked = self._apply_social_boost(
             ranked,
             {str(uuid.UUID(repo_id)) for repo_id in (social_repo_ids or [])},
@@ -2307,6 +2468,8 @@ class QdrantV2Retriever:
                 )
 
     def health(self) -> dict[str, Any]:
+        if not self._ranking_ready():
+            raise RuntimeError("Feed relevance warmup is incomplete")
         if self.heavy_ranker_required and self.ranker is None:
             raise RuntimeError(
                 "V2 heavy ranker is required but unavailable: "
@@ -2364,6 +2527,9 @@ class QdrantV2Retriever:
             "allow_missing_embedding_revision": self.allow_missing_embedding_revision,
             "minimum_eligible_repository_points": self.minimum_eligible_repositories,
             "heavy_ranker_enabled": self.heavy_ranker_enabled,
+            "feed_relevance_enabled": self.feed_relevance_enabled,
+            "feed_ranking_policy": self.ranking_policy,
+            "interleave_exploration": getattr(self.assembler, "interleave_exploration", False),
             "diversity_mode": self.diversity_mode,
             "diversity_traffic_percent": self.diversity_traffic_percent,
             "heavy_ranker_required": self.heavy_ranker_required,

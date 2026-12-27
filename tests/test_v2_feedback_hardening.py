@@ -41,6 +41,7 @@ from feedback.v2 import (
     MissingVectorError,
     OrderedFeedbackApplier,
     OrderedFeedbackConsumer,
+    PermanentFeedbackError,
     TrackedRepositoryLimitError,
     VersionEventConflict,
     DLQ_MOVE_LUA,
@@ -727,6 +728,30 @@ def test_stale_feedback_cannot_overwrite_newer_onboarding_in_memory_qdrant():
     client.close()
 
 
+def test_backend_first_occurrence_keeps_learning_beyond_256_opens_without_growing_state():
+    user_id, repo_id = str(uuid.uuid4()), str(uuid.uuid4())
+    qdrant = FakeQdrant(user_id, repo_id)
+    applier = OrderedFeedbackApplier(qdrant, _settings())
+    for version in range(1, 258):
+        repo = str(uuid.uuid4())
+        qdrant.repo.id = qdrant.repo.payload["repo_id"] = repo
+        opened = dict(_event(user_id, repo, version, "readme_open"), first_occurrence=True)
+        assert applier.apply(opened).status == "applied"
+    learned = qdrant.user.vector
+    assert learned[1] > 0.9
+    assert not qdrant.user.payload[APPLIED_SIGNALS_KEY]
+    assert applier.apply(opened).status == "duplicate"
+    repeated = dict(_event(user_id, repo, 258, "readme_open"), first_occurrence=False)
+    with applier.repository_read_batch([repeated]):
+        assert applier.apply(repeated).status == "applied"
+    assert qdrant.repository_reads == 257
+    assert qdrant.user.payload["last_feedback_version"] == 258
+    assert qdrant.user.vector == pytest.approx(learned)
+    for invalid in (dict(opened, first_occurrence="true"), dict(opened, event_type="like")):
+        with pytest.raises(PermanentFeedbackError):
+            applier.normalize_event(invalid)
+
+
 def test_tracked_repository_cap_blocks_new_state_but_preserves_reversal():
     user_id, tracked_repo_id, new_repo_id = (
         str(uuid.uuid4()),
@@ -780,6 +805,25 @@ def test_feedback_ledger_has_an_exact_serialized_byte_ceiling():
     assert qdrant.upserts == 0
 
 
+def test_feedback_accepts_only_the_pinned_minilm_alias(monkeypatch):
+    user_id, repo_id = str(uuid.uuid4()), str(uuid.uuid4())
+    qdrant = FakeQdrant(user_id, repo_id)
+    monkeypatch.setenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+    qdrant.user.payload.update(embedding_model="all-MiniLM-L6-v2", embedding_model_revision=EMBEDDING_MODEL_REVISION)
+    qdrant.repo.payload["embedding_model"] = "all-MiniLM-L6-v2"
+    applier = OrderedFeedbackApplier(qdrant, _settings())
+    assert applier.apply(_event(user_id, repo_id, 1, "dislike")).status == "applied"
+
+    qdrant.repo.payload["embedding_model_revision"] = "0" * 40
+    with pytest.raises(MissingVectorError):
+        applier.apply(_event(user_id, repo_id, 2, "like"))
+    qdrant.repo.payload["embedding_model_revision"] = EMBEDDING_MODEL_REVISION
+    qdrant.user.payload["embedding_model_revision"] = "0" * 40
+    with pytest.raises(MissingVectorError):
+        applier.apply(_event(user_id, repo_id, 2, "like"))
+    assert qdrant.upserts == 1
+
+
 def test_incompatible_repository_vector_never_updates_user_profile():
     user_id, repo_id = str(uuid.uuid4()), str(uuid.uuid4())
     qdrant = FakeQdrant(user_id, repo_id)
@@ -830,6 +874,22 @@ def test_two_consumers_serialize_same_user():
     assert maximum_active == 1
 
 
+def test_lost_set_reply_cleans_only_the_attempted_lock_token():
+    class LostReply(FakeRedis):
+        def set(self, *args, **kwargs):
+            super().set(*args, **kwargs)
+            raise TimeoutError("reply lost after SET")
+
+    redis = LostReply()
+    for owner in (None, "other-worker"):
+        if owner:
+            FakeRedis.set(redis, "job", owner, px=600_000)
+        with pytest.raises(TimeoutError):
+            with renewable_redis_lock(redis, "job", ttl_ms=600_000, wait_seconds=0):
+                pytest.fail("an ambiguous acquisition must never enter the critical section")
+        assert redis.get("job") == owner
+
+
 def test_renewable_lock_renews_and_detects_lost_ownership():
     redis = FakeRedis()
     with renewable_redis_lock(
@@ -866,7 +926,8 @@ def test_renewable_lock_renews_and_detects_lost_ownership():
 def test_dlq_replay_is_dry_run_by_default_and_execute_is_idempotent():
     source_id = "123-0"
     payload = {
-        **_event(str(uuid.uuid4()), str(uuid.uuid4()), 1),
+        **_event(str(uuid.uuid4()), str(uuid.uuid4()), 1, "share"),
+        "first_occurrence": "false",
         "retryable": "1",
         "failure_code": "RETRY_EXHAUSTED",
     }
@@ -882,6 +943,8 @@ def test_dlq_replay_is_dry_run_by_default_and_execute_is_idempotent():
     assert replayer.replay(source_id, execute=True).status == "duplicate"
     assert redis.eval.call_count == 1
     assert redis.eval.call_args.args[7] == "777"
+    assert "first_occurrence" in redis.eval.call_args.args
+    assert "false" in redis.eval.call_args.args
     assert "xdel" in redis.eval.call_args.args[0]
     assert "MAXLEN" not in redis.eval.call_args.args[0]
 
@@ -1004,6 +1067,100 @@ def test_feedback_worker_logging_writes_structured_json_to_stdout(capsys):
         package_logger.handlers = previous_handlers
         package_logger.setLevel(previous_level)
         package_logger.propagate = previous_propagate
+
+
+def test_restart_drains_a_single_viewers_burst_without_waiting_for_another_reclaim_window():
+    user_id, repo_id = str(uuid.uuid4()), str(uuid.uuid4())
+    settings = _settings(read_batch_size=20, consumer_workers=2)
+    qdrant, redis = FakeQdrant(user_id, repo_id), FakeRedis()
+    pending = [("1-0", _event(user_id, repo_id, 1))]
+    live = []
+    entered, release, other_applied = threading.Event(), threading.Event(), threading.Event()
+
+    class SlowFirstWrite(OrderedFeedbackApplier):
+        def apply(self, payload):
+            if payload["user_id"] != user_id:
+                other_applied.set()
+                return ApplyResult("applied", 1)
+            if payload["feedback_version"] == "1":
+                entered.set()
+                assert release.wait(timeout=5)
+            return super().apply(payload)
+
+    def claim(*args, count):
+        # A claimed entry is no longer eligible until its idle timer expires.
+        batch = pending[:count]
+        del pending[:count]
+        return ("0-0", batch)
+
+    redis.xautoclaim = claim
+    redis.xpending_range = lambda *args: []  # No other viewers pending in this live-traffic case.
+    redis.xreadgroup = lambda *args, **kwargs: [(settings.stream_name, [live.pop()])] if live else []
+    consumer = OrderedFeedbackConsumer(redis, SlowFirstWrite(qdrant, settings), settings)
+    try:
+        consumer.run_once(wait=False)
+        assert entered.wait(timeout=2)
+        pending.extend((f"{i}-0", _event(user_id, repo_id, i)) for i in range(2, 7))
+        consumer.run_once(wait=False)  # One lane slot free.
+        live.append(("7-0", _event(str(uuid.uuid4()), repo_id, 1)))
+        consumer.run_once(wait=False)  # Lane full, but another user can still run.
+        assert other_applied.wait(timeout=2)
+        release.set()
+        for _ in range(6):
+            consumer.run_once(wait=False)
+            consumer._scheduler.drain()
+        assert redis.acks.count("7-0") == 1
+        assert [ack for ack in redis.acks if ack != "7-0"] == [f"{i}-0" for i in range(1, 7)]
+        assert qdrant.user.payload["last_feedback_version"] == 6
+    finally:
+        release.set()
+        consumer.close()
+
+
+def test_full_viewer_lane_does_not_block_another_viewers_pending_feedback(local_redis):
+    settings = _settings(read_batch_size=3, consumer_workers=2, read_block_ms=10)
+    stream, group = settings.stream_name, settings.consumer_group
+    busy, other, repo = (str(uuid.uuid4()) for _ in range(3))
+    entered, release, recovered = threading.Event(), threading.Event(), threading.Event()
+    applied = []
+
+    class SlowViewer:
+        def apply(self, payload):
+            if payload["user_id"] == other:
+                recovered.set()
+            elif payload["feedback_version"] == "1":
+                entered.set()
+                assert release.wait(timeout=5)
+            applied.append((payload["user_id"], payload["feedback_version"]))
+            return ApplyResult("applied", int(payload["feedback_version"]))
+
+    consumer = OrderedFeedbackConsumer(local_redis, SlowViewer(), settings)
+    try:
+        for version in (1, 2):
+            local_redis.xadd(stream, _event(busy, repo, version))
+        consumer.run_once(wait=False)
+        assert entered.wait(timeout=2)
+        # A second consumer died after delivery. Age its entries without sleeping.
+        blocked = [local_redis.xadd(stream, _event(busy, repo, i)) for i in (3, 4)]
+        ready = local_redis.xadd(stream, _event(other, repo, 1))
+        local_redis.xreadgroup(group, "lost", {stream: ">"})
+        local_redis.xclaim(stream, group, "lost", 0, [*blocked, ready], idle=settings.reclaim_idle_ms + 1000)
+        consumer.run_once(wait=False)
+        consumer.run_once(wait=False)  # The other viewer is on the next pending page.
+        assert recovered.wait(timeout=1)
+        remaining = local_redis.xpending_range(stream, group, "-", "+", 10, consumername="lost")
+        assert [row["message_id"] for row in remaining] == blocked
+        assert all(row["time_since_delivered"] >= settings.reclaim_idle_ms for row in remaining)
+        release.set()
+        consumer._scheduler.drain()
+        consumer.run_once(wait=False)
+        consumer._scheduler.drain()
+        assert [v for uid, v in applied if uid == busy] == ["1", "2", "3", "4"]
+        assert applied.count((other, "1")) == 1
+        assert local_redis.xpending(stream, group)["pending"] == 0
+    finally:
+        release.set()
+        consumer.close()
 
 
 def test_consumer_read_batch_reuses_repository_snapshot_without_reusing_user_state():

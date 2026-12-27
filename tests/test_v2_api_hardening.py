@@ -4,7 +4,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -15,10 +15,12 @@ from pydantic import ValidationError
 
 from api import main as api_main
 from api.contracts import OnboardingJob, RepositoryRefreshJob
+from api.metrics import render_prometheus, reset_metrics_for_tests
 from api.v2 import _onboard_user_job, _repository_job_lock_settings
 from embedding import runtime as embedding_runtime
 from embedding.runtime import EmbeddingDeadlineExceeded
 from feedback.v2 import FeedbackEventIdConflictError
+from embedding.user_profile_store import UserProfileWriteConflict
 from retrieval.v2_retriever import RecommendationBatch, RankedRepository
 
 
@@ -111,6 +113,44 @@ def test_stale_onboarding_skips_embedding_inference() -> None:
 
     assert exc_info.value.status_code == 409
     pipeline_factory.assert_not_called()
+
+
+def test_profile_erasure_needs_separate_authority_and_blocks_replayed_onboarding(monkeypatch):
+    job = _onboarding_job()
+    request = job.model_dump(mode="json", include={"job_id", "user_id", "schema_version"})
+    path = "/api/v2/users/erase"
+    client = TestClient(api_main.app)
+    headers = {"x-internal-secret": "1" * 64}
+    monkeypatch.setenv("INTERNAL_API_SECRET", headers["x-internal-secret"])
+    monkeypatch.setenv("ACCOUNT_ERASURE_CAPABILITY", "2" * 64)
+    assert client.post(path, headers=headers, json=request).status_code == 403
+    headers["x-account-erasure-capability"] = "2" * 64
+    store = MagicMock()
+    store.retrieve_user.return_value = SimpleNamespace(payload={"account_deleted": True})
+    lease = nullcontext(SimpleNamespace(assert_owned=MagicMock()))
+    with patch("api.v2.producer"), patch("api.v2.user_vector_lock", return_value=lease), patch(
+        "api.v2.user_profile_store", return_value=store
+    ), patch("api.v2.onboarding_pipeline") as pipeline:
+        with monkeypatch.context() as rotation:
+            rotation.setenv("INTERNAL_API_SECRET_PREVIOUS", "2" * 64)
+            assert client.post(path, headers=headers, json=request).status_code == 503
+            store.erase_user.assert_not_called()
+        with patch.object(store, "erase_user", side_effect=UserProfileWriteConflict):
+            conflict = client.post(path, headers=headers, json=request)
+            assert conflict.status_code == 503
+            assert conflict.json()["retryable"] is True
+        reset_metrics_for_tests()
+        response = client.post(path, headers=headers, json=request)
+        assert response.status_code == 200, response.text
+        metrics = render_prometheus({}).splitlines()
+        assert 'ml_api_requests_total{method="POST",route="/api/v2/users/erase",status_class="2xx"} 1' in metrics
+        assert 'ml_stage_duration_seconds_count{operation="profile_erasure",stage="service",outcome="ok"} 1' in metrics
+        assert response.json() == {"erased": True, "job_id": str(job.job_id), "user_id": str(job.user_id)}
+        store.erase_user.assert_called_once_with(str(job.user_id))
+        with pytest.raises(HTTPException) as denied:
+            _onboard_user_job(job)
+        assert denied.value.status_code == 410
+        pipeline.assert_not_called()
 
 
 def test_onboarding_timeout_is_reported_as_retryable(monkeypatch) -> None:
@@ -623,6 +663,26 @@ def test_public_liveness_is_static_and_only_exact_get_bypasses_auth(monkeypatch)
     for method, path in [("post", "/healthz"), ("get", "/healthz/"),
                          ("get", "/api/v2/health/live"), ("get", "/api/v2/health/ready")]:
         assert client.request(method, path, follow_redirects=False).status_code == 503
+
+
+def test_internal_secret_rotation_accepts_overlap_and_retires_previous_key(monkeypatch):
+    old, current = "previous-internal-key", "current-internal-key"
+    monkeypatch.setenv("INTERNAL_API_SECRET", current)
+    monkeypatch.setenv("INTERNAL_API_SECRET_PREVIOUS", old)
+    monkeypatch.setenv("INTERNAL_API_HEADER", "x-internal-secret")
+    client = TestClient(api_main.app)
+    path = "/api/v2/health/live"
+    for key in (old, current):
+        assert client.get(path, headers={"x-internal-secret": key}).status_code == 200
+    assert client.get(path, headers={"x-internal-secret": "unrelated"}).status_code == 401
+    assert client.get(path, headers=[("x-internal-secret", old),
+                                     ("x-internal-secret", current)]).status_code == 401
+    monkeypatch.delenv("INTERNAL_API_SECRET_PREVIOUS")
+    assert client.get(path, headers={"x-internal-secret": old}).status_code == 401
+    assert client.get(path, headers={"x-internal-secret": current}).status_code == 200
+    monkeypatch.setenv("INTERNAL_API_SECRET_PREVIOUS", old)
+    monkeypatch.delenv("INTERNAL_API_SECRET")
+    assert client.get(path, headers={"x-internal-secret": old}).status_code == 503
 
 
 def test_feedback_auth_rotation_keeps_rejections_outside_enqueue(monkeypatch, caplog):

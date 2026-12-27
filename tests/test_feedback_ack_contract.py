@@ -45,6 +45,18 @@ def producer_for(redis):
     return DurableFeedbackProducer(redis, replace(V2FeedbackSettings.from_env(), stream_name='isolated-ack-test'))
 
 
+def test_first_occurrence_preserves_legacy_fingerprint_and_requires_one_time_action(monkeypatch):
+    producer = producer_for(ProducerRedis())
+    monkeypatch.setattr(v2, 'producer', lambda: producer)
+    original = {**event(), 'event_type': 'readme_open'}
+    assert producer.enqueue([{**original, 'dwell_ms': None}]) == (1, 0)
+    assert post([original]).json()['duplicates'] == 1
+    assert post([{**original, 'first_occurrence': None}]).json()['duplicates'] == 1
+    assert post([{**original, 'first_occurrence': False}]).status_code == 409
+    assert post([{**event(), 'first_occurrence': True}]).status_code == 422
+    assert post([{**original, 'first_occurrence': 'true'}]).status_code == 422
+
+
 def test_actual_producer_mixed_replay_and_canonical_http_ack_ids(monkeypatch):
     redis = ProducerRedis()
     monkeypatch.setattr(v2, 'producer', lambda: producer_for(redis))

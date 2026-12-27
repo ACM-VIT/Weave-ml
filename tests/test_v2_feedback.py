@@ -1,3 +1,4 @@
+import json
 import threading
 import uuid
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ from feedback.interactions import INTERACTIONS, get_interaction
 from feedback.v2 import (
     CONSUMER_HEARTBEAT,
     DurableFeedbackProducer,
+    FeedbackStateError,
     OrderedFeedbackApplier,
     OrderedFeedbackConsumer,
 )
@@ -96,7 +98,7 @@ def test_consumer_refreshes_heartbeat_during_slow_processing(monkeypatch):
         else pytest.fail("heartbeat was not refreshed while processing")
     )
     consumer = OrderedFeedbackConsumer(redis_client=redis, applier=applier)
-    consumer._messages = lambda: iter(
+    consumer._messages = lambda *, wait: iter(
         [("1-0", {"user_id": str(uuid.uuid4())})]
     )
     monkeypatch.setattr("feedback.v2.CONSUMER_HEARTBEAT_TTL_SECONDS", 0.3)
@@ -126,6 +128,80 @@ def test_feedback_skips_duplicate_and_holds_version_gap():
     assert duplicate.status == "duplicate"
     assert gap.status == "gap"
     assert gap_client.upserts == []
+
+
+def test_full_dimension_reactions_fit_and_replace_legacy_adjustments_exactly(tmp_path):
+    from scripts.expand_feedback_reactions import expand_export
+
+    user_id, repo_id = str(uuid.uuid4()), str(uuid.uuid4())
+    client = FakeQdrant(user_id, repo_id)
+    applier = OrderedFeedbackApplier(client)
+    rng = np.random.default_rng(42)
+    vectors = rng.normal(size=(257, 384))
+    vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+    old_delta = np.array(vector_delta(vectors[0], vectors[1], 0.15))
+    original = SimpleNamespace(id=user_id, vector=vectors[0].tolist(), payload={
+        "user_id": user_id,
+        LATENT_KEY: (vectors[0] + old_delta).tolist(),
+        ADJUSTMENTS_KEY: {repo_id: {"reaction": {"action": "like", "delta": old_delta.tolist()}}},
+    })
+    user = original
+    for version in range(1, 256):
+        _, user = applier.prepare(event(user_id, str(uuid.uuid4()), version, "dislike"),
+            user=user, repository_vector=lambda *_: vectors[version])
+        if version == 1:
+            small = user
+    source, target = tmp_path / "points.jsonl", tmp_path / "expanded.jsonl"
+    source.write_text(small.model_dump_json() + "\n")
+    expand_export(source, target, 1)
+    expanded = json.loads(target.read_text())
+    assert expanded["payload"][ADJUSTMENTS_KEY][repo_id]["reaction"] == original.payload[ADJUSTMENTS_KEY][repo_id]["reaction"]
+    assert expanded["vector"] == small.vector
+    assert expanded["payload"]["last_feedback_version"] == 1
+    # A single oversized profile must block the whole export, including the valid prefix.
+    another = str(uuid.uuid4())
+    large = user.model_copy(update={"id": another, "payload": {**user.payload, "user_id": another}})
+    source.write_text(small.model_dump_json() + "\n" + large.model_dump_json())
+    with pytest.raises(ValueError, match="byte limit"):
+        expand_export(source, tmp_path / "partial", 2)
+    assert not (tmp_path / "partial").exists()
+    assert original.payload[ADJUSTMENTS_KEY][repo_id]["reaction"]["delta"] == old_delta.tolist()
+    replacement = event(user_id, repo_id, 256, "dislike")
+    _, updated = applier.prepare(replacement, user=user, repository_vector=lambda *_: vectors[-1])
+    baseline = np.array(user.payload[LATENT_KEY]) - old_delta
+    expected = baseline + vector_delta(baseline, vectors[-1], -0.15)
+    np.testing.assert_array_equal(updated.payload[LATENT_KEY], baseline + (expected / max(1., np.linalg.norm(expected)) - baseline))
+    user.payload[ADJUSTMENTS_KEY][repo_id]["reaction"]["delta_f64_v1"] = "corrupt"
+    with pytest.raises(FeedbackStateError):
+        applier.prepare(replacement, user=user, repository_vector=lambda *_: vectors[-1])
+
+
+def test_dislike_streak_keeps_new_likes_effective_and_reactions_replaceable():
+    user_id, repo_id = str(uuid.uuid4()), str(uuid.uuid4())
+    client = FakeQdrant(user_id, repo_id)
+    applier = OrderedFeedbackApplier(client)
+    user = client.user
+    for version in range(1, 41):
+        _, user = applier.prepare(
+            event(user_id, str(uuid.uuid4()), version, "dislike"),
+            user=user,
+            repository_vector=lambda *_: [0.0, 1.0],
+        )
+
+    # A Like on another topic must still move the profile toward it.
+    def react(point, version, action):
+        _, updated = applier.prepare(
+            event(user_id, repo_id, version, action),
+            user=point,
+            repository_vector=lambda *_: [1.0, 0.0],
+        )
+        return updated
+
+    liked = react(user, 41, "like")
+    assert liked.vector[0] - user.vector[0] > 0.1
+    switched = react(react(user, 41, "dislike"), 42, "like")
+    assert switched.vector == pytest.approx(liked.vector)
+    assert switched.payload[LATENT_KEY] == pytest.approx(liked.payload[LATENT_KEY])
 
 
 @pytest.mark.parametrize(
@@ -196,6 +272,8 @@ def test_passive_signal_is_applied_only_once(passive_action):
     assert np.allclose(client.user.vector, first_vector)
     assert client.user.payload[APPLIED_SIGNALS_KEY][repo_id] == [passive_action]
     assert client.user.payload["last_feedback_version"] == 2
+    applier.apply(dict(event(user_id, repo_id, 3, passive_action), first_occurrence=True))
+    assert np.allclose(client.user.vector, first_vector)
 
 
 def test_action_registry_is_complete_and_immutable():

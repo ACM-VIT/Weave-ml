@@ -622,6 +622,13 @@ def _validate_ranker_and_retrieval(v: _Validator) -> None:
         v.issue("V2_HEAVY_RANKER_DEVICE", "must be auto, cpu or cuda")
     enabled = v.boolean("V2_HEAVY_RANKER_ENABLED")
     required = v.boolean("V2_HEAVY_RANKER_REQUIRED")
+    projected = v.boolean("V2_FEED_RELEVANCE", default=False)
+    v.boolean("V2_INTERLEAVE_EXPLORATION", default=False)
+    policy = v.environ.get("V2_FEED_RANKING_POLICY", "heavy").strip()
+    if policy not in {"heavy", "fusion-v1", "interests-v1"}:
+        v.issue("V2_FEED_RANKING_POLICY", "must be heavy, fusion-v1 or interests-v1")
+    elif projected and policy != "heavy":
+        v.issue("V2_FEED_RANKING_POLICY", "requires V2_FEED_RELEVANCE=false for unmodified queries")
     if enabled is not True:
         v.issue(
             "V2_HEAVY_RANKER_ENABLED",
@@ -827,11 +834,20 @@ def validate_production_config(
         )
 
     secret = validator.raw("INTERNAL_API_SECRET", required=True)
-    if secret is not None and not re.fullmatch(r"[0-9a-f]{64}", secret):
+    if secret is not None and not re.fullmatch(r"[0-9a-f]{64}", env["INTERNAL_API_SECRET"]):
         validator.issue(
             "INTERNAL_API_SECRET",
             "must be exactly 64 lowercase hexadecimal characters",
         )
+
+    previous_secret = env.get("INTERNAL_API_SECRET_PREVIOUS", "")
+    if previous_secret:
+        if not re.fullmatch(r"[0-9a-f]{64}", previous_secret):
+            validator.issue("INTERNAL_API_SECRET_PREVIOUS",
+                            "must be exactly 64 lowercase hexadecimal characters")
+        if previous_secret == secret:
+            validator.issue("INTERNAL_API_SECRET_PREVIOUS",
+                            "must differ from the current secret")
 
     for name in sorted(FORBIDDEN_ONLINE_ENV_VARS):
         if env.get(name, "").strip():
@@ -839,6 +855,17 @@ def validate_production_config(
                 name,
                 "must not be present in the online API/feedback env file",
             )
+
+    # Serving remains available when account erasure has not been provisioned.
+    erasure = env.get("ACCOUNT_ERASURE_CAPABILITY")
+    if erasure and (
+        not re.fullmatch(r"[0-9a-f]{64}", erasure)
+        or erasure in (secret, env.get("INTERNAL_API_SECRET_PREVIOUS"), env.get("SCORING_CAPTURE_CAPABILITY"))
+    ):
+        validator.issue(
+            "ACCOUNT_ERASURE_CAPABILITY",
+            "requires an independent 64-character lowercase hexadecimal credential",
+        )
 
     _validate_feedback(validator)
     _validate_vector_and_model(validator)
@@ -856,22 +883,17 @@ def load_env_file(path: str | os.PathLike[str]) -> dict[str, str]:
     for line_number, raw_line in enumerate(
         source.read_text(encoding="utf-8").splitlines(), start=1
     ):
-        line = raw_line.strip()
+        # Docker run --env-file keeps value whitespace and quotes literally.
+        line = raw_line.lstrip()
         if not line or line.startswith("#"):
             continue
-        if line.startswith("export "):
-            line = line[7:].lstrip()
         if "=" not in line:
             raise ValueError(f"line {line_number} must use NAME=VALUE syntax")
         name, value = line.split("=", 1)
-        name = name.strip()
         if not _ENV_NAME.fullmatch(name):
             raise ValueError(f"line {line_number} has an invalid variable name")
         if name in values:
             raise ValueError(f"line {line_number} duplicates {name}")
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
-            value = value[1:-1]
         values[name] = value
     return values
 

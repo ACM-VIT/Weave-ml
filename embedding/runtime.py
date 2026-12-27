@@ -19,7 +19,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from functools import lru_cache, wraps
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Literal, TypeVar
 
 from config import (
     EMBEDDING_MODEL_REVISION,
@@ -363,26 +363,30 @@ def embedding_admission() -> threading.BoundedSemaphore:
 
 
 async def run_embedding_job(function: Callable[..., T], *args: Any, **kwargs: Any) -> T:
-    return await _run_embedding_job(embedding_executor, function, *args, **kwargs)
+    return await _run_embedding_job(embedding_executor, "embedding", function, *args, **kwargs)
 
 
-async def run_onboarding_job(function: Callable[..., T], *args: Any, **kwargs: Any) -> T:
-    """Run admitted onboarding independently of repository provider/storage waits.
+async def run_onboarding_job(
+    function: Callable[..., T], *args: Any,
+    operation: Literal["onboard", "profile_erasure"] = "onboard", **kwargs: Any,
+) -> T:
+    """Run admitted profile work independently of repository provider/storage waits.
 
     Both classes retain the existing total admission ceiling. A saturated global
     ceiling still rejects new work rather than reserving or overcommitting slots.
     """
-    return await _run_embedding_job(onboarding_executor, function, *args, **kwargs)
+    return await _run_embedding_job(onboarding_executor, operation, function, *args, **kwargs)
 
 
 async def _run_embedding_job(
     executor_factory: Callable[[], ThreadPoolExecutor],
+    operation: str,
     function: Callable[..., T],
+    /,
     *args: Any,
     **kwargs: Any,
 ) -> T:
     with runtime_admission():
-        operation = "onboard" if executor_factory is onboarding_executor else "embedding"
         observation = WorkObservation(operation)
         admission = embedding_admission()
         if not admission.acquire(blocking=False):

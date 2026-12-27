@@ -957,6 +957,29 @@ def load_ranker(**kwargs):
                          manifest_path=str(ARTIFACTS / "model_manifest.json"),
                          require_production_manifest=True, **kwargs)
 
+
+@pytest.mark.parametrize("expected_model", [
+    "all-MiniLM-L6-v2",
+    "sentence-transformers/all-MiniLM-L6-v2",
+])
+def test_strict_ranker_preserves_the_supported_serving_label(expected_model):
+    service = load_ranker(expected_embedding_model=expected_model,
+                          expected_embedding_model_revision=EMBEDDING_MODEL_REVISION,
+                          device="cpu")
+    assert service.ready and service.production_qualified
+    assert service.embedding_model == expected_model
+
+
+@pytest.mark.parametrize("model,revision,field", [
+    ("another-owner/all-MiniLM-L6-v2", EMBEDDING_MODEL_REVISION, "embedding_model"),
+    ("sentence-transformers/all-MiniLM-L6-v2", "0" * 40, "embedding_model_revision"),
+])
+def test_strict_ranker_rejects_other_encoder_owners_and_revisions(model, revision, field):
+    with pytest.raises(RuntimeError, match=f"{field} does not match"):
+        load_ranker(expected_embedding_model=model,
+                    expected_embedding_model_revision=revision, device="cpu")
+
+
 def test_explicit_cpu_ignores_automatic_cuda_preference(monkeypatch):
     monkeypatch.setattr("torch.cuda.is_available", lambda: True)
     service = load_ranker(device="cpu")
