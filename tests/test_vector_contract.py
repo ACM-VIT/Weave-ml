@@ -480,6 +480,12 @@ def test_default_v2_metadata_and_embedding_outputs_remain_exact():
     )
     assert result.embedding_version == "repo-embedding-v2"
     assert result.source_hash == "25d12c250331ee764c1b5e7485643e682aec97d4cb2067006569c2d3049607a2"
+    from embedding.embedding_pipeline import RepositoryEmbeddingPipeline
+    qualified = RepositoryEmbeddingPipeline(
+        config=RepositoryEmbeddingConfig(model_name="sentence-transformers/all-MiniLM-L6-v2"),
+        embedder=_Issue25RecordingEncoder(),
+    )
+    assert qualified.embed_repository(source).source_hash == result.source_hash
     assert _issue25_vector_hash(result.metadata_embedding) == "dab2fb0e3dfb27b391df9a98e7838d09549dd4fe5f116038131fe8bb3bdbe57f"
     assert _issue25_vector_hash(result.final_embedding) == "03313ab315bcf001167eb5edfa66cc6a613d5e91f03281db97551c777c7bbd6b"
 
