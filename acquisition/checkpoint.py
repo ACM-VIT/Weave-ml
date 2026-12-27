@@ -291,8 +291,10 @@ class CorpusCheckpoint:
                 removable.append(name)
         # Cooldowns are active suppression state and must never be evicted to
         # admit new records; overflow of that state is backpressure, below.
+        if len(records) + reserve <= self.policy.max_history_entries:
+            return
         removable.sort(key=lambda name: records[name].get("timestamp") or "")
-        for name in removable[:max(0, len(records) - self.policy.max_history_entries + reserve)]:
+        for name in removable[:len(records) + reserve - self.policy.max_history_entries]:
             records.pop(name)
 
     def clear_failure(self, repository: str) -> None:
@@ -346,6 +348,7 @@ class CorpusCheckpoint:
         self._validate(self.data)
         if self.data.get("version") != self.VERSION:
             raise ValueError("Cannot save an unsupported acquisition checkpoint version")
+        self.prune_history()
         self.data["updated_at"] = self._now()
         encoded = (json.dumps(self.data, indent=2, sort_keys=True) + "\n").encode("utf-8")
         if len(encoded) > self.policy.max_checkpoint_bytes:

@@ -685,3 +685,20 @@ def test_large_import_retains_rejection_cooldowns_across_restart(tmp_path):
     resumed.clear_rejection("TEAM/P0")
     assert len(resumed.excluded_names()) == 1001
     assert resumed.pending_persistence == ["Team/retry"]
+
+
+def test_checkpoint_save_expires_old_rejections_below_capacity(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from acquisition.checkpoint import CorpusCheckpoint
+
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    path = tmp_path / "resume.json"
+    checkpoint = CorpusCheckpoint(path, clock=lambda: now)
+    checkpoint.record_rejection("Team/expired", ["no README"])
+    checkpoint.add_pending_persistence(["Team/retry"])
+    checkpoint.save()
+    now += timedelta(days=31)
+    checkpoint.record_rejection("Team/fresh", ["no README"])
+    checkpoint.save()
+    assert list(json.loads(path.read_text())["rejected"]) == ["team/fresh"]
+    assert CorpusCheckpoint(path, clock=lambda: now).pending_persistence == ["Team/retry"]
