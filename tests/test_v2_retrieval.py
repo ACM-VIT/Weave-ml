@@ -792,6 +792,46 @@ def test_v2_retrieval_applies_diversity_freshness_and_deterministic_exploration(
     assert first[0].repo_id == client.repo_ids[7]
 
 
+def test_interleaved_discovery_spreads_new_topics_and_replays_the_generation():
+    import random
+    from collections import Counter
+
+    rows = [
+        dict(repo_id=str(i), score=150 - i, owner_github_id=str(i + 1),
+             primary_language=f"language-{i % 15}",
+             fork_family_github_id=str(i + 1), topics=["Go" if i < 80 else f"topic-{i}"])
+        for i in range(150)
+    ]
+    rows[80]["owner_github_id"] = rows[0]["owner_github_id"]
+    rows[81]["fork_family_github_id"] = rows[1]["fork_family_github_id"]
+    assembler = FeedAssemblySystem(interleave_exploration=True)
+
+    def feed(seed):
+        return [int(item["repo_id"]) for item in assembler.shape_batch(
+            rows + [rows[0]], seen_repo_ids={"82"}, target_size=45, randomizer=random.Random(seed),
+        )]
+
+    page = feed(42)
+    assert page == feed(42) and page != feed(43)
+    assert len(set(page)) == len(page) == 45 and page[:3] == [0, 1, 2]
+    assert [i for i in page if i < 30] == list(range(30))
+    assert not {80, 81, 82}.intersection(page)
+    assert max(Counter(rows[i]["primary_language"] for i in page).values()) <= 5
+    sampled = [pos for pos, i in enumerate(page) if i >= 30]
+    assert all(b - a > 1 for a, b in zip(sampled, sampled[1:]))
+    surprises = [pos + 1 for pos, i in enumerate(page) if i >= 80]
+    assert 4 <= len(surprises) <= 5 and 4 <= surprises[0] <= 8
+    assert all(6 <= b - a <= 13 for a, b in zip(surprises, surprises[1:]))
+
+
+def test_interleaved_discovery_keeps_short_or_unlabeled_feeds_useful():
+    rows = [dict(repo_id=str(i), score=10 - i) for i in range(7)]
+    assembler = FeedAssemblySystem(interleave_exploration=True)
+    for size in (3, 7):
+        page = assembler.shape_batch(rows, target_size=size)
+        assert [item["repo_id"] for item in page] == [str(i) for i in range(size)]
+
+
 def _diversity_candidate(number, vector, **overrides):
     from inference.diversity import DiversityCandidate
     values = dict(repo_id=str(uuid.UUID(int=number)), score=1 - number / 100,
