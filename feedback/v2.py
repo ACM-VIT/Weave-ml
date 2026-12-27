@@ -1448,17 +1448,19 @@ class OrderedFeedbackConsumer:
             return
         block_ms = self.settings.read_block_ms
         try:
-            # XAUTOCLAIM resets the idle clock even on entries we cannot
-            # schedule. A recovered page can belong entirely to one viewer.
-            # The synchronous path waits for lane space before each submission.
+            # XAUTOCLAIM resets the idle clock before exposing user IDs. The
+            # poll lock serializes submissions, so lane space can only grow
+            # between this check and admission. Synchronous polls wait for it.
+            if not wait and self._scheduler is not None:
+                count = min(count, self._scheduler.reclaim_capacity)
             claimed = self.redis.xautoclaim(
                 self.settings.stream_name,
                 self.settings.consumer_group,
                 self.consumer,
                 self.settings.reclaim_idle_ms,
                 self._reclaim_cursor,
-                count=count if wait else min(count, UserFeedbackScheduler.USER_CAPACITY),
-            )
+                count=count,
+            ) if count else None
             if claimed:
                 raw_cursor = claimed[0]
                 next_cursor = (
@@ -1468,7 +1470,7 @@ class OrderedFeedbackConsumer:
                 )
                 self._reclaim_cursor = "0-0" if next_cursor == "0-0" else next_cursor
             messages = claimed[1] if claimed and len(claimed) > 1 else []
-            if not wait and (messages or self._reclaim_cursor != "0-0"):
+            if not wait and (not count or messages or self._reclaim_cursor != "0-0"):
                 # Let new traffic take its turn without sleeping a full idle
                 # poll between each pair of already-pending events.
                 block_ms = min(block_ms, 100)

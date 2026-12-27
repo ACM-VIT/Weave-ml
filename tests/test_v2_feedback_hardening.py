@@ -1071,9 +1071,21 @@ def test_feedback_worker_logging_writes_structured_json_to_stdout(capsys):
 
 def test_restart_drains_a_single_viewers_burst_without_waiting_for_another_reclaim_window():
     user_id, repo_id = str(uuid.uuid4()), str(uuid.uuid4())
-    settings = _settings(read_batch_size=20)
+    settings = _settings(read_batch_size=20, consumer_workers=2)
     qdrant, redis = FakeQdrant(user_id, repo_id), FakeRedis()
-    pending = [(f"{i}-0", _event(user_id, repo_id, i)) for i in range(1, 7)]
+    pending = [("1-0", _event(user_id, repo_id, 1))]
+    live = []
+    entered, release, other_applied = threading.Event(), threading.Event(), threading.Event()
+
+    class SlowFirstWrite(OrderedFeedbackApplier):
+        def apply(self, payload):
+            if payload["user_id"] != user_id:
+                other_applied.set()
+                return ApplyResult("applied", 1)
+            if payload["feedback_version"] == "1":
+                entered.set()
+                assert release.wait(timeout=5)
+            return super().apply(payload)
 
     def claim(*args, count):
         # A claimed entry is no longer eligible until its idle timer expires.
@@ -1082,15 +1094,25 @@ def test_restart_drains_a_single_viewers_burst_without_waiting_for_another_recla
         return ("0-0", batch)
 
     redis.xautoclaim = claim
-    redis.xreadgroup = lambda *args, **kwargs: []
-    consumer = OrderedFeedbackConsumer(redis, OrderedFeedbackApplier(qdrant, settings), settings)
+    redis.xreadgroup = lambda *args, **kwargs: [(settings.stream_name, [live.pop()])] if live else []
+    consumer = OrderedFeedbackConsumer(redis, SlowFirstWrite(qdrant, settings), settings)
     try:
+        consumer.run_once(wait=False)
+        assert entered.wait(timeout=2)
+        pending.extend((f"{i}-0", _event(user_id, repo_id, i)) for i in range(2, 7))
+        consumer.run_once(wait=False)  # One lane slot free.
+        live.append(("7-0", _event(str(uuid.uuid4()), repo_id, 1)))
+        consumer.run_once(wait=False)  # Lane full, but another user can still run.
+        assert other_applied.wait(timeout=2)
+        release.set()
         for _ in range(6):
             consumer.run_once(wait=False)
             consumer._scheduler.drain()
-        assert redis.acks == [f"{i}-0" for i in range(1, 7)]
+        assert redis.acks.count("7-0") == 1
+        assert [ack for ack in redis.acks if ack != "7-0"] == [f"{i}-0" for i in range(1, 7)]
         assert qdrant.user.payload["last_feedback_version"] == 6
     finally:
+        release.set()
         consumer.close()
 
 

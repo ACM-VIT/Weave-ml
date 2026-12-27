@@ -57,6 +57,17 @@ class UserFeedbackScheduler:
         with self._condition:
             return len(self._ids)
 
+    @property
+    def reclaim_capacity(self) -> int:
+        """Slots guaranteed even when every claimed event is for the busiest user."""
+        with self._condition:
+            busiest = max(
+                (len(queue) + int(user_id in self._active)
+                 for user_id, queue in self._queues.items()),
+                default=0,
+            )
+            return min(self.capacity - len(self._ids), self.USER_CAPACITY - busiest)
+
     def submit(self, work: Work) -> bool:
         with self._condition:
             if (
