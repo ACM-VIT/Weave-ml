@@ -1094,6 +1094,7 @@ def test_restart_drains_a_single_viewers_burst_without_waiting_for_another_recla
         return ("0-0", batch)
 
     redis.xautoclaim = claim
+    redis.xpending_range = lambda *args: []  # No other viewers pending in this live-traffic case.
     redis.xreadgroup = lambda *args, **kwargs: [(settings.stream_name, [live.pop()])] if live else []
     consumer = OrderedFeedbackConsumer(redis, SlowFirstWrite(qdrant, settings), settings)
     try:
@@ -1111,6 +1112,52 @@ def test_restart_drains_a_single_viewers_burst_without_waiting_for_another_recla
         assert redis.acks.count("7-0") == 1
         assert [ack for ack in redis.acks if ack != "7-0"] == [f"{i}-0" for i in range(1, 7)]
         assert qdrant.user.payload["last_feedback_version"] == 6
+    finally:
+        release.set()
+        consumer.close()
+
+
+def test_full_viewer_lane_does_not_block_another_viewers_pending_feedback(local_redis):
+    settings = _settings(read_batch_size=3, consumer_workers=2, read_block_ms=10)
+    stream, group = settings.stream_name, settings.consumer_group
+    busy, other, repo = (str(uuid.uuid4()) for _ in range(3))
+    entered, release, recovered = threading.Event(), threading.Event(), threading.Event()
+    applied = []
+
+    class SlowViewer:
+        def apply(self, payload):
+            if payload["user_id"] == other:
+                recovered.set()
+            elif payload["feedback_version"] == "1":
+                entered.set()
+                assert release.wait(timeout=5)
+            applied.append((payload["user_id"], payload["feedback_version"]))
+            return ApplyResult("applied", int(payload["feedback_version"]))
+
+    consumer = OrderedFeedbackConsumer(local_redis, SlowViewer(), settings)
+    try:
+        for version in (1, 2):
+            local_redis.xadd(stream, _event(busy, repo, version))
+        consumer.run_once(wait=False)
+        assert entered.wait(timeout=2)
+        # A second consumer died after delivery. Age its entries without sleeping.
+        blocked = [local_redis.xadd(stream, _event(busy, repo, i)) for i in (3, 4)]
+        ready = local_redis.xadd(stream, _event(other, repo, 1))
+        local_redis.xreadgroup(group, "lost", {stream: ">"})
+        local_redis.xclaim(stream, group, "lost", 0, [*blocked, ready], idle=settings.reclaim_idle_ms + 1000)
+        consumer.run_once(wait=False)
+        consumer.run_once(wait=False)  # The other viewer is on the next pending page.
+        assert recovered.wait(timeout=1)
+        remaining = local_redis.xpending_range(stream, group, "-", "+", 10, consumername="lost")
+        assert [row["message_id"] for row in remaining] == blocked
+        assert all(row["time_since_delivered"] >= settings.reclaim_idle_ms for row in remaining)
+        release.set()
+        consumer._scheduler.drain()
+        consumer.run_once(wait=False)
+        consumer._scheduler.drain()
+        assert [v for uid, v in applied if uid == busy] == ["1", "2", "3", "4"]
+        assert applied.count((other, "1")) == 1
+        assert local_redis.xpending(stream, group)["pending"] == 0
     finally:
         release.set()
         consumer.close()

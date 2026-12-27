@@ -1416,6 +1416,7 @@ class OrderedFeedbackConsumer:
         self.release_id = _runtime_release_id(production=self.settings.production)
         self.heartbeat_value = f"{self.release_id}|{self.consumer}"
         self._reclaim_cursor = "0-0"
+        self._pending_min = "-"
         self._scheduler: UserFeedbackScheduler | None = None
         self._poll_lock = threading.Lock()
         self._closed = False
@@ -1442,34 +1443,66 @@ class OrderedFeedbackConsumer:
         return self.settings.read_batch_size if self._scheduler is None else min(
             self.settings.read_batch_size, self._scheduler.capacity - self._scheduler.pending)
 
+    @staticmethod
+    def _lane_id(message_id: str, payload: Mapping[str, Any]) -> str:
+        try:
+            return str(uuid.UUID(str(payload.get("user_id"))))
+        except (TypeError, ValueError, AttributeError):
+            return f"invalid:{message_id}"
+
+    def _claim_available_lanes(self, scheduler: UserFeedbackScheduler, capacity: int):
+        # XAUTOCLAIM cannot skip a full viewer. Inspect one bounded pending page
+        # without resetting idle clocks, advancing past even a fully blocked page.
+        stream, group = self.settings.stream_name, self.settings.consumer_group
+        size, idle = self.settings.read_batch_size, self.settings.reclaim_idle_ms
+        page = self.redis.xpending_range(stream, group, self._pending_min, "+", size)
+        self._pending_min = f"({page[-1]['message_id']}" if len(page) == size else "-"
+        ids = [row["message_id"] for row in page if row["time_since_delivered"] >= idle]
+        if not ids:
+            return []
+        with self.redis.pipeline(transaction=False) as pipe:
+            for message_id in ids:
+                pipe.xrange(stream, message_id, message_id)
+            rows = pipe.execute()
+        # One per viewer per pass. Only this poll submits, so each free slot
+        # stays available. XCLAIM rechecks idle time against concurrent consumers.
+        selected = {}
+        for row in rows:
+            if not row:  # Another worker acknowledged and deleted it.
+                continue
+            message_id, payload = row[0]
+            viewer = self._lane_id(message_id, payload)
+            if viewer not in selected and scheduler.can_admit(message_id, viewer):
+                selected[viewer] = message_id
+                if len(selected) == capacity:
+                    break
+        if not selected:
+            return []
+        return self.redis.xclaim(stream, group, self.consumer, idle, list(selected.values()))
+
     def _messages(self, *, wait: bool):
-        count = self._read_capacity()
-        if count <= 0:
+        capacity = self._read_capacity()
+        if capacity <= 0:
             return
         block_ms = self.settings.read_block_ms
         try:
-            # XAUTOCLAIM resets the idle clock before exposing user IDs. The
-            # poll lock serializes submissions, so lane space can only grow
-            # between this check and admission. Synchronous polls wait for it.
-            if not wait and self._scheduler is not None:
-                count = min(count, self._scheduler.reclaim_capacity)
-            claimed = self.redis.xautoclaim(
-                self.settings.stream_name,
-                self.settings.consumer_group,
-                self.consumer,
-                self.settings.reclaim_idle_ms,
-                self._reclaim_cursor,
-                count=count,
-            ) if count else None
-            if claimed:
-                raw_cursor = claimed[0]
-                next_cursor = (
-                    raw_cursor.decode("utf-8")
-                    if isinstance(raw_cursor, bytes)
-                    else str(raw_cursor)
+            scheduler = self._scheduler
+            count = capacity if wait or scheduler is None else min(capacity, scheduler.reclaim_capacity)
+            if not count and scheduler is not None:
+                messages = self._claim_available_lanes(scheduler, capacity)
+            else:
+                claimed = self.redis.xautoclaim(
+                    self.settings.stream_name,
+                    self.settings.consumer_group,
+                    self.consumer,
+                    self.settings.reclaim_idle_ms,
+                    self._reclaim_cursor,
+                    count=count,
                 )
-                self._reclaim_cursor = "0-0" if next_cursor == "0-0" else next_cursor
-            messages = claimed[1] if claimed and len(claimed) > 1 else []
+                if claimed:
+                    cursor = claimed[0]
+                    self._reclaim_cursor = cursor.decode("utf-8") if isinstance(cursor, bytes) else str(cursor)
+                messages = claimed[1] if claimed and len(claimed) > 1 else []
             if not wait and (not count or messages or self._reclaim_cursor != "0-0"):
                 # Let new traffic take its turn without sleeping a full idle
                 # poll between each pair of already-pending events.
@@ -1959,10 +1992,7 @@ class OrderedFeedbackConsumer:
                     for message_id, payload in self._messages(wait=wait):
                         if self._admission_stop.is_set():
                             break
-                        try:
-                            user_id = str(uuid.UUID(str(payload.get("user_id"))))
-                        except (TypeError, ValueError, AttributeError):
-                            user_id = f"invalid:{message_id}"
+                        user_id = self._lane_id(message_id, payload)
                         snapshot = (getattr(self.applier._repository_batches, "points", None)
                             if isinstance(self.applier, OrderedFeedbackApplier) else None)
                         # Excess deliveries stay unacknowledged in Redis; no

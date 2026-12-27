@@ -68,16 +68,18 @@ class UserFeedbackScheduler:
             )
             return min(self.capacity - len(self._ids), self.USER_CAPACITY - busiest)
 
+    def can_admit(self, message_id: str, user_id: str) -> bool:
+        with self._condition:
+            return (
+                not self._closed
+                and message_id not in self._ids
+                and len(self._ids) < self.capacity
+                and len(self._queues.get(user_id, ())) + int(user_id in self._active) < self.USER_CAPACITY
+            )
+
     def submit(self, work: Work) -> bool:
         with self._condition:
-            if (
-                self._closed
-                or work.message_id in self._ids
-                or len(self._ids) >= self.capacity
-            ):
-                return False
-            queue = self._queues.get(work.user_id)
-            if len(queue or ()) + int(work.user_id in self._active) >= self.USER_CAPACITY:
+            if not self.can_admit(work.message_id, work.user_id):
                 return False
             queue = self._queues.setdefault(work.user_id, deque())
             queue.append(work)
