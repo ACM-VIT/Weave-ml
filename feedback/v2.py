@@ -1154,15 +1154,27 @@ class OrderedFeedbackApplier:
             raise TrackedRepositoryLimitError()
 
         def transition_delta() -> np.ndarray:
-            return self._finite_vector(
+            alpha = self._alpha(normalized)
+            delta = self._finite_vector(
                 vector_delta(
                     accumulator,
                     repository_vector(repo_id, dimension),
-                    self._alpha(normalized),
+                    alpha,
                 ),
                 dimension,
                 label="feedback delta",
             )
+            if alpha < 0:
+                # Negative interpolation amplifies the latent vector on every
+                # dismissal. Bound its length so later Likes still have weight,
+                # and record the applied change for reaction replacement.
+                candidate = accumulator + delta
+                length = float(np.linalg.norm(candidate))
+                if not math.isfinite(length):
+                    raise FeedbackStateError("feedback produced an invalid vector")
+                if length > 1.0:
+                    return candidate / length - accumulator
+            return delta
 
         if definition.reversal_of:
             family = definition.state_family or ""

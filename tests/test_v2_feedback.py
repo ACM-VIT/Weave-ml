@@ -128,6 +128,34 @@ def test_feedback_skips_duplicate_and_holds_version_gap():
     assert gap_client.upserts == []
 
 
+def test_dislike_streak_keeps_new_likes_effective_and_reactions_replaceable():
+    user_id, repo_id = str(uuid.uuid4()), str(uuid.uuid4())
+    client = FakeQdrant(user_id, repo_id)
+    applier = OrderedFeedbackApplier(client)
+    user = client.user
+    for version in range(1, 41):
+        _, user = applier.prepare(
+            event(user_id, str(uuid.uuid4()), version, "dislike"),
+            user=user,
+            repository_vector=lambda *_: [0.0, 1.0],
+        )
+
+    # A Like on another topic must still move the profile toward it.
+    def react(point, version, action):
+        _, updated = applier.prepare(
+            event(user_id, repo_id, version, action),
+            user=point,
+            repository_vector=lambda *_: [1.0, 0.0],
+        )
+        return updated
+
+    liked = react(user, 41, "like")
+    assert liked.vector[0] - user.vector[0] > 0.1
+    switched = react(react(user, 41, "dislike"), 42, "like")
+    assert switched.vector == pytest.approx(liked.vector)
+    assert switched.payload[LATENT_KEY] == pytest.approx(liked.payload[LATENT_KEY])
+
+
 @pytest.mark.parametrize(
     ("forward", "reverse"),
     [("like", "unlike"), ("dislike", "undislike"), ("save", "unsave")],
