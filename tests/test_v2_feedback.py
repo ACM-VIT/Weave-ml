@@ -252,6 +252,8 @@ def test_passive_signal_is_applied_only_once(passive_action):
     assert np.allclose(client.user.vector, first_vector)
     assert client.user.payload[APPLIED_SIGNALS_KEY][repo_id] == [passive_action]
     assert client.user.payload["last_feedback_version"] == 2
+    applier.apply(dict(event(user_id, repo_id, 3, passive_action), first_occurrence=True))
+    assert np.allclose(client.user.vector, first_vector)
 
 
 def test_action_registry_is_complete_and_immutable():

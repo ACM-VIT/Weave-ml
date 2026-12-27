@@ -14,6 +14,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     StringConstraints,
     field_validator,
     model_validator,
@@ -21,6 +22,7 @@ from pydantic import (
 
 from contracts.repository_languages import RepositoryLanguageObservation
 from ingestion.lifecycle import RepositoryLifecycleObservation
+from feedback.interactions import validate_first_occurrence
 from feedback.v2_settings import V2FeedbackSettings
 from embedding.vector_contract import validate_diversity_metadata
 from summarization.contracts import CardSummaryArtifact
@@ -265,6 +267,9 @@ class FeedbackEvent(StrictModel):
         "enum": [event for event in get_args(EventType) if event != "impression"],
     })
     dwell_ms: int | None = None
+    # Omit this field alone for legacy events. Redis deduplication includes
+    # every serialized key, including a null dwell_ms.
+    first_occurrence: StrictBool | None = Field(default=None, exclude_if=lambda value: value is None)
     occurred_at: datetime
 
     @field_validator("feedback_version", mode="before", json_schema_input_type=Annotated[int, Field(ge=1)] | Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]*$")])
@@ -279,9 +284,10 @@ class FeedbackEvent(StrictModel):
         return _utc(value, field_name="occurred_at")
 
     @model_validator(mode="after")
-    def validate_dwell(self):
+    def validate_interaction(self):
         if self.event_type == "impression":
             raise ValueError("impressions are offline-only and must not be sent to ML")
+        validate_first_occurrence(self.event_type, self.first_occurrence)
         if self.event_type == "dwell":
             minimum, maximum = feedback_dwell_bounds()
             if self.dwell_ms is None or not minimum <= self.dwell_ms <= maximum:

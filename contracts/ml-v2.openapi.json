@@ -489,6 +489,17 @@
             ],
             "title": "Feedback Version"
           },
+          "first_occurrence": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "First Occurrence"
+          },
           "occurred_at": {
             "format": "date-time",
             "title": "Occurred At",

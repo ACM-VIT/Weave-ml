@@ -41,6 +41,7 @@ from feedback.v2 import (
     MissingVectorError,
     OrderedFeedbackApplier,
     OrderedFeedbackConsumer,
+    PermanentFeedbackError,
     TrackedRepositoryLimitError,
     VersionEventConflict,
     DLQ_MOVE_LUA,
@@ -727,6 +728,30 @@ def test_stale_feedback_cannot_overwrite_newer_onboarding_in_memory_qdrant():
     client.close()
 
 
+def test_backend_first_occurrence_keeps_learning_beyond_256_opens_without_growing_state():
+    user_id, repo_id = str(uuid.uuid4()), str(uuid.uuid4())
+    qdrant = FakeQdrant(user_id, repo_id)
+    applier = OrderedFeedbackApplier(qdrant, _settings())
+    for version in range(1, 258):
+        repo = str(uuid.uuid4())
+        qdrant.repo.id = qdrant.repo.payload["repo_id"] = repo
+        opened = dict(_event(user_id, repo, version, "readme_open"), first_occurrence=True)
+        assert applier.apply(opened).status == "applied"
+    learned = qdrant.user.vector
+    assert learned[1] > 0.9
+    assert not qdrant.user.payload[APPLIED_SIGNALS_KEY]
+    assert applier.apply(opened).status == "duplicate"
+    repeated = dict(_event(user_id, repo, 258, "readme_open"), first_occurrence=False)
+    with applier.repository_read_batch([repeated]):
+        assert applier.apply(repeated).status == "applied"
+    assert qdrant.repository_reads == 257
+    assert qdrant.user.payload["last_feedback_version"] == 258
+    assert qdrant.user.vector == pytest.approx(learned)
+    for invalid in (dict(opened, first_occurrence="true"), dict(opened, event_type="like")):
+        with pytest.raises(PermanentFeedbackError):
+            applier.normalize_event(invalid)
+
+
 def test_tracked_repository_cap_blocks_new_state_but_preserves_reversal():
     user_id, tracked_repo_id, new_repo_id = (
         str(uuid.uuid4()),
@@ -901,7 +926,8 @@ def test_renewable_lock_renews_and_detects_lost_ownership():
 def test_dlq_replay_is_dry_run_by_default_and_execute_is_idempotent():
     source_id = "123-0"
     payload = {
-        **_event(str(uuid.uuid4()), str(uuid.uuid4()), 1),
+        **_event(str(uuid.uuid4()), str(uuid.uuid4()), 1, "share"),
+        "first_occurrence": "false",
         "retryable": "1",
         "failure_code": "RETRY_EXHAUSTED",
     }
@@ -917,6 +943,8 @@ def test_dlq_replay_is_dry_run_by_default_and_execute_is_idempotent():
     assert replayer.replay(source_id, execute=True).status == "duplicate"
     assert redis.eval.call_count == 1
     assert redis.eval.call_args.args[7] == "777"
+    assert "first_occurrence" in redis.eval.call_args.args
+    assert "false" in redis.eval.call_args.args
     assert "xdel" in redis.eval.call_args.args[0]
     assert "MAXLEN" not in redis.eval.call_args.args[0]
 

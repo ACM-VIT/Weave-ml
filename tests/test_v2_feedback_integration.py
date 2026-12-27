@@ -29,6 +29,7 @@ from embedding.vector_contract import (
     user_point_id,
 )
 from embedding.user_profile_store import QdrantUserProfileStore
+from feedback.event_handlers import APPLIED_SIGNALS_KEY
 from feedback.v2 import (
     DurableFeedbackProducer,
     OrderedFeedbackApplier,
@@ -88,6 +89,7 @@ def test_v2_api_stream_consumer_restart_qdrant_round_trip(monkeypatch):
     repo_id = str(uuid.uuid4())
     event_id = str(uuid.uuid4())
     late_id, dwell_id = str(uuid.uuid4()), str(uuid.uuid4())
+    first_id, repeat_id = str(uuid.uuid4()), str(uuid.uuid4())
     created: list[str] = []
 
     try:
@@ -223,15 +225,31 @@ def test_v2_api_stream_consumer_restart_qdrant_round_trip(monkeypatch):
         assert int(pending["pending"]) == 0
         assert producer.health()["feedback_consumer_active"] is True
 
+        # Redis string encoding must retain false and still advance the cursor.
+        first = dict(event_id=first_id, user_id=user_id, repo_id=repo_id, feedback_version=2,
+                     event_type="github_open", first_occurrence=True, occurred_at="2026-07-21T00:00:00Z")
+        repeat = dict(first, event_id=repeat_id, feedback_version=3, first_occurrence=False)
+        assert producer.enqueue([first]) == (1, 0)
+        assert restarted_consumer.run_once() == 1
+        learned = qdrant.retrieve(settings.user_collection, ids=[user_id], with_vectors=True)[0]
+        assert learned.vector != pytest.approx(updated.vector)
+        assert producer.enqueue([repeat]) == (1, 0)
+        assert restarted_consumer.run_once() == 1
+        current = qdrant.retrieve(settings.user_collection, ids=[user_id], with_vectors=True)[0]
+        assert current.payload["last_feedback_version"] == 3
+        assert current.payload["last_feedback_status"] == "applied"
+        assert not current.payload[APPLIED_SIGNALS_KEY]
+        assert current.vector == pytest.approx(learned.vector)
+
         # Accepted before deletion, delivered after it. A durable tombstone must
         # drain this pending event without restoring a vector or creating a DLQ item.
         assert producer.enqueue([{
             "event_id": late_id, "user_id": user_id, "repo_id": repo_id,
-            "feedback_version": 2, "event_type": "like", "dwell_ms": None,
+            "feedback_version": 4, "event_type": "like", "dwell_ms": None,
             "occurred_at": "2026-07-21T00:00:01Z",
         }, {
             "event_id": dwell_id, "user_id": user_id, "repo_id": repo_id,
-            "feedback_version": 3, "event_type": "dwell", "dwell_ms": settings.dwell_min_ms,
+            "feedback_version": 5, "event_type": "dwell", "dwell_ms": settings.dwell_min_ms,
             "occurred_at": "2026-07-21T00:00:02Z",
         }]) == (2, 0)
         store = QdrantUserProfileStore(client=qdrant)
@@ -255,6 +273,10 @@ def test_v2_api_stream_consumer_restart_qdrant_round_trip(monkeypatch):
                 settings.dead_letter_stream,
                 settings.heartbeat_key,
                 f"{settings.stream_name}:accepted:{event_id}",
+                f"{settings.stream_name}:accepted:{first_id}",
+                f"{settings.stream_name}:accepted:{repeat_id}",
+                f"{settings.stream_name}:attempts:{first_id}",
+                f"{settings.stream_name}:attempts:{repeat_id}",
                 f"{settings.stream_name}:accepted:{dwell_id}",
                 f"{settings.stream_name}:attempts:{dwell_id}",
                 f"{settings.stream_name}:accepted:{late_id}",

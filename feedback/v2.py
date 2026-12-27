@@ -62,7 +62,7 @@ from feedback.event_handlers import (
     LATENT_KEY,
     vector_delta,
 )
-from feedback.interactions import get_interaction
+from feedback.interactions import get_interaction, validate_first_occurrence
 from feedback.safe_logging import configure_feedback_worker_logging
 from feedback.user_lock import LockAcquisitionError, LockLostError, user_vector_lock
 from feedback.v2_settings import V2FeedbackSettings
@@ -275,6 +275,15 @@ def _redis_field(value: Any) -> str:
     return str(value)
 
 
+def _decode_feedback_fields(payload: Mapping[str, Any]) -> Mapping[str, Any]:
+    # Only decode the two strings emitted by _redis_field. Malformed values
+    # go through per-event rejection without failing the rest of the batch.
+    first = payload.get("first_occurrence")
+    if first in ("true", "false"):
+        return {**payload, "first_occurrence": first == "true"}
+    return payload
+
+
 def _event_fingerprint(event: Mapping[str, Any]) -> str:
     try:
         canonical = json.dumps(
@@ -355,6 +364,11 @@ class DurableFeedbackProducer:
     def enqueue(self, events: Iterable[dict[str, Any]]) -> tuple[int, int]:
         commands: list[tuple[str, str, list[str]]] = []
         for event in events:
+            if "first_occurrence" in event:
+                validate_first_occurrence(event.get("event_type", ""), event["first_occurrence"])
+                if event["first_occurrence"] is None:
+                    event = dict(event)
+                    del event["first_occurrence"]
             raw_event_id = event.get("event_id")
             try:
                 event_id = str(uuid.UUID(str(raw_event_id)))
@@ -707,6 +721,10 @@ class OrderedFeedbackApplier:
         if event_type == "impression" or not definition.realtime:
             raise PermanentFeedbackError("offline-only events cannot modify the online vector")
         normalized["event_type"] = event_type
+        try:
+            validate_first_occurrence(event_type, event.get("first_occurrence"))
+        except ValueError as exc:
+            raise PermanentFeedbackError(str(exc)) from exc
 
         raw_dwell = event.get("dwell_ms")
         if event_type == "dwell":
@@ -943,7 +961,7 @@ class OrderedFeedbackApplier:
                 normalized = self.normalize_event(event)
             except PermanentFeedbackError:
                 continue
-            if get_interaction(normalized["event_type"]).reversal_of:
+            if normalized.get("first_occurrence") is False or get_interaction(normalized["event_type"]).reversal_of:
                 continue
             repo_id = repository_point_id(normalized["repo_id"])
             if repo_id not in ids:
@@ -1185,9 +1203,10 @@ class OrderedFeedbackApplier:
         definition = get_interaction(normalized["event_type"])
         repo_state = adjustments.get(repo_id, {})
         tracked_repositories = set(adjustments) | set(applied_signals)
+        first_occurrence = normalized.get("first_occurrence")
         persists_repository_state = (
             bool(definition.state_family) and not definition.reversal_of
-        ) or definition.apply_once
+        ) or (definition.apply_once and first_occurrence is None)
         if (
             repo_id not in tracked_repositories
             and persists_repository_state
@@ -1241,10 +1260,13 @@ class OrderedFeedbackApplier:
                     "event_id": normalized["event_id"],
                 }
         elif definition.apply_once:
-            repo_signals = applied_signals.setdefault(repo_id, [])
-            if normalized["event_type"] not in repo_signals:
+            # SQL decides first occurrence for new events. Keep pre-migration
+            # markers authoritative while the ordered cursor fences redelivery.
+            repo_signals = applied_signals.get(repo_id, [])
+            if first_occurrence is not False and normalized["event_type"] not in repo_signals:
                 accumulator += transition_delta()
-                repo_signals.append(normalized["event_type"])
+                if first_occurrence is None:
+                    applied_signals[repo_id] = [*repo_signals, normalized["event_type"]]
         else:
             accumulator += transition_delta()
 
@@ -1464,6 +1486,10 @@ class OrderedFeedbackConsumer:
     def _repository_messages(self, messages):
         # Scope snapshots to each actual reclaim/new-read response. Do not
         # buffer pending work while waiting for the following blocking read.
+        messages = [
+            (message_id, _decode_feedback_fields(payload))
+            for message_id, payload in messages
+        ]
         context = (
             self.applier.repository_read_batch(payload for _, payload in messages)
             if isinstance(self.applier, OrderedFeedbackApplier)

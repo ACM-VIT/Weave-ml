@@ -71,3 +71,8 @@ def get_interaction(interaction_type: str) -> InteractionDefinition:
         return INTERACTIONS[normalized]
     except KeyError as exc:
         raise ValueError(f"Unsupported interaction type: {interaction_type}") from exc
+
+
+def validate_first_occurrence(event_type: str, value: bool | None) -> None:
+    if value is not None and (type(value) is not bool or not get_interaction(event_type).apply_once):
+        raise ValueError("first_occurrence must be a boolean for a one-time interaction")
