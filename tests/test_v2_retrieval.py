@@ -1278,6 +1278,35 @@ def test_required_v2_cold_start_waits_for_onboarding_vector_without_hybrid():
     assert counters["fallback_user_vector_unavailable"] == 1
 
 
+def test_only_confirmed_missing_profiles_signal_backend_repair(monkeypatch):
+    from fastapi.testclient import TestClient
+    from api import main as api_main
+
+    monkeypatch.setenv("INTERNAL_API_SECRET", "profile-contract-secret")
+    client = HeavyRankerQdrant()
+    retriever = QdrantV2Retriever(
+        client=client, ranker=DeterministicHeavyRanker(), heavy_ranker_enabled=True,
+        heavy_ranker_required=True, heavy_ranker_traffic_percent=100,
+    )
+    payload = {
+        "schema_version": 2, "generation_id": str(uuid.uuid4()), "user_id": client.user_id,
+        "feed_version": 7, "limit": 2, "exclude_repo_ids": [], "context": {"cold_start": False},
+    }
+    http = TestClient(api_main.app, headers={"x-internal-secret": "profile-contract-secret"})
+    invalid = SimpleNamespace(id=client.user_id, vector=VECTOR, payload=_user_payload(embedding_model_revision="stale"))
+    with patch("api.v2.retriever", return_value=retriever), patch.object(
+        retriever, "_fetch_user_profile", side_effect=[[], [invalid], ConnectionError("internal")],
+    ):
+        missing = http.post("/api/v2/recommendations/generate", json=payload)
+        assert missing.status_code == 503
+        assert missing.json()["code"] == "USER_VECTOR_UNAVAILABLE"
+        assert missing.json()["detail"] == "User profile vector is unavailable."
+        for _ in range(2):
+            unavailable = http.post("/api/v2/recommendations/generate", json=payload)
+            assert unavailable.status_code == 503
+            assert unavailable.json()["code"] == "DEPENDENCY_UNAVAILABLE"
+
+
 def test_missing_profile_modes_are_explicit_for_cold_and_normal_requests():
     client = HeavyRankerQdrant()
     client.retrieve = lambda **_kwargs: []

@@ -105,7 +105,7 @@ from ingestion.features import (
     score_code_health,
     trend_velocity as calculate_trend_velocity,
 )
-from retrieval.v2_retriever import QdrantV2Retriever, RetrievalDependencyError
+from retrieval.v2_retriever import MissingUserProfileError, QdrantV2Retriever, RetrievalDependencyError
 from retrieval.runtime import (
     retrieval_runtime_cleanup_actions, retrieval_runtime_drain_actions,
 )
@@ -1337,6 +1337,11 @@ async def generate_recommendations(
         raise V2ServiceHTTPException(status_code=503, error_code="SCORING_CAPTURE_UNAVAILABLE", retryable=True,
             detail="Requested scoring capture is unavailable; retry after the provider is ready.",
             headers={"Retry-After": "2"}) from None
+    except MissingUserProfileError:
+        raise V2ServiceHTTPException(
+            status_code=503, error_code="USER_VECTOR_UNAVAILABLE", retryable=True,
+            detail="User profile vector is unavailable.", headers={"Retry-After": "2"},
+        ) from None
     except Exception as exc:
         raise _operation_error(
             "recommendations",

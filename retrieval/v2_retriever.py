@@ -163,6 +163,10 @@ class RetrievalDependencyError(RuntimeError):
     """Raised when no bounded retrieval channel can reach Qdrant."""
 
 
+class MissingUserProfileError(RetrievalDependencyError):
+    """A successful lookup confirmed that the requested profile does not exist."""
+
+
 @dataclass(frozen=True, slots=True)
 class RankedRepository:
     repo_id: str
@@ -1867,6 +1871,15 @@ class QdrantV2Retriever:
         def decode_profile(points):
             nonlocal effective_input
             if model_context is None:
+                # Only an empty point lookup permits the backend to consider
+                # onboarding repair. Invalid or unreadable state must stay fenced.
+                if (self.heavy_ranker_required and heavy_selected and self.ranker is not None
+                        and scoring_capture is None and isinstance(points, list) and not points):
+                    self._record_ranking_result(
+                        heavy_selected=True, ranker_applied=False,
+                        fallback_code="USER_VECTOR_UNAVAILABLE", served=False,
+                    )
+                    raise MissingUserProfileError(_FALLBACK_MESSAGES["USER_VECTOR_UNAVAILABLE"])
                 return self._profile_from_points(user_id, points)
             from feedback.model_runtime import model_runtime
             from feedback.model_serving import owned_input
