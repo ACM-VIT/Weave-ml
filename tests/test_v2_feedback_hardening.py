@@ -830,6 +830,22 @@ def test_two_consumers_serialize_same_user():
     assert maximum_active == 1
 
 
+def test_lost_set_reply_cleans_only_the_attempted_lock_token():
+    class LostReply(FakeRedis):
+        def set(self, *args, **kwargs):
+            super().set(*args, **kwargs)
+            raise TimeoutError("reply lost after SET")
+
+    redis = LostReply()
+    for owner in (None, "other-worker"):
+        if owner:
+            FakeRedis.set(redis, "job", owner, px=600_000)
+        with pytest.raises(TimeoutError):
+            with renewable_redis_lock(redis, "job", ttl_ms=600_000, wait_seconds=0):
+                pytest.fail("an ambiguous acquisition must never enter the critical section")
+        assert redis.get("job") == owner
+
+
 def test_renewable_lock_renews_and_detects_lost_ownership():
     redis = FakeRedis()
     with renewable_redis_lock(

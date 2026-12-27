@@ -83,6 +83,19 @@ class RenewableRedisLock:
         return self._lost.is_set()
 
     def acquire(self) -> "RenewableRedisLock":
+        if self._acquired or self._stop.is_set():
+            raise LockAcquisitionError("a lock instance can only be used once")
+        try:
+            return self._acquire()
+        except Exception:
+            # SET NX may have committed before its reply was lost. A retry
+            # can also see that same key as busy. Never enter on uncertainty.
+            self._stop.set()
+            self._release_token()
+            self._acquired = False
+            raise
+
+    def _acquire(self) -> "RenewableRedisLock":
         deadline = time.monotonic() + self.wait_seconds
         while True:
             if self.redis.set(self.key, self.token, nx=True, px=self.ttl_ms):
@@ -136,20 +149,23 @@ class RenewableRedisLock:
         self._stop.set()
         if self._renew_thread is not None:
             self._renew_thread.join(timeout=max(0.1, self.renew_interval_seconds + 0.1))
+        owned = self._release_token()
+        self._acquired = False
+        if not owned:
+            self._lost.set()
+        return owned and not self._lost.is_set()
+
+    def _release_token(self) -> bool:
         try:
             released = self.redis.eval(RELEASE_LOCK_LUA, 1, self.key, self.token)
-            owned = int(released or 0) == 1
+            return int(released or 0) == 1
         except Exception:
             self._lost.set()
             logger.error(
                 "redis lock release failed",
                 extra={"lock_context": {"key": self.key, "status": "release_failed"}},
             )
-            owned = False
-        self._acquired = False
-        if not owned:
-            self._lost.set()
-        return owned and not self._lost.is_set()
+            return False
 
     def __enter__(self) -> "RenewableRedisLock":
         return self.acquire()
