@@ -8,6 +8,7 @@ renewable lock from :mod:`feedback.user_lock`.
 
 from __future__ import annotations
 
+import base64
 import json
 import hashlib
 import logging
@@ -18,6 +19,7 @@ import signal
 import socket
 import threading
 import uuid
+import zlib
 from copy import deepcopy
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -760,12 +762,36 @@ class OrderedFeedbackApplier:
         return vector
 
     @staticmethod
-    def _adjustments(payload: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    def _pack_delta(delta: np.ndarray) -> str:
+        # Group equal-significance bytes for compression. Keep every binary64
+        # bit so replacing a reaction subtracts exactly the applied change.
+        planes = delta.astype("<f8", copy=False).view("u1").reshape(-1, 8).T
+        return base64.b85encode(zlib.compress(planes.tobytes())).decode("ascii")
+
+    @classmethod
+    def _reaction_delta(cls, stored: Mapping[str, Any], dimension: int) -> np.ndarray:
+        if "delta_f64_v1" not in stored:
+            return cls._finite_vector(stored.get("delta"), dimension, label="stored feedback delta")
+        encoded = stored["delta_f64_v1"]
+        if not isinstance(encoded, str) or len(encoded) > dimension * 11 + 64 or "delta" in stored:
+            raise FeedbackStateError("invalid packed reaction")
+        try:
+            decoder = zlib.decompressobj()
+            raw = decoder.decompress(base64.b85decode(encoded), dimension * 8 + 1)
+        except (ValueError, zlib.error) as exc:
+            raise FeedbackStateError("invalid packed reaction") from exc
+        if not decoder.eof or decoder.unused_data or len(raw) != dimension * 8:
+            raise FeedbackStateError("invalid packed reaction length")
+        delta = np.frombuffer(raw, dtype="u1").reshape(8, dimension).T.copy().view("<f8").ravel()
+        return cls._finite_vector(delta, dimension, label="stored feedback delta")
+
+    @classmethod
+    def _adjustments(cls, payload: Mapping[str, Any], dimension: int) -> dict[str, dict[str, Any]]:
         value = payload.get(ADJUSTMENTS_KEY, {})
         if not isinstance(value, Mapping):
             raise FeedbackStateError(f"{ADJUSTMENTS_KEY} must be an object")
-        adjustments = deepcopy(dict(value))
-        for repo_id, repo_state in adjustments.items():
+        adjustments = {}
+        for repo_id, repo_state in value.items():
             if not isinstance(repo_id, str) or not isinstance(repo_state, Mapping):
                 raise FeedbackStateError(f"{ADJUSTMENTS_KEY} contains invalid repository state")
             validated_state: dict[str, Any] = {}
@@ -775,7 +801,15 @@ class OrderedFeedbackApplier:
                 action = stored.get("action")
                 if not isinstance(action, str) or not action:
                     raise FeedbackStateError(f"{ADJUSTMENTS_KEY} contains an invalid action")
-                validated_state[family] = dict(stored)
+                # Compact legacy arrays on the next owned transition. Do not
+                # change the snapshot on a read, duplicate or rejected write.
+                entry = dict(stored)
+                if family == "reaction" and "delta" in entry:
+                    entry["delta_f64_v1"] = cls._pack_delta(cls._reaction_delta(entry, dimension))
+                    del entry["delta"]
+                if family == "save":
+                    entry.pop("delta", None)
+                validated_state[family] = entry
             adjustments[repo_id] = validated_state
         return adjustments
 
@@ -1138,7 +1172,7 @@ class OrderedFeedbackApplier:
         accumulator = self._finite_vector(
             payload.get(LATENT_KEY, current), dimension, label="feedback latent vector"
         ).copy()
-        adjustments = self._adjustments(payload)
+        adjustments = self._adjustments(payload, dimension)
         applied_signals = self._applied_signals(payload)
         definition = get_interaction(normalized["event_type"])
         repo_state = adjustments.get(repo_id, {})
@@ -1188,15 +1222,14 @@ class OrderedFeedbackApplier:
             stored = repo_state.get(family)
             if not stored or stored.get("action") != normalized["event_type"]:
                 if stored:
-                    accumulator -= self._finite_vector(
-                        stored.get("delta"), dimension, label="stored feedback delta"
-                    )
+                    accumulator -= self._reaction_delta(stored, dimension)
                 delta = transition_delta()
                 accumulator += delta
                 adjustments[repo_id] = repo_state
                 repo_state[family] = {
                     "action": normalized["event_type"],
-                    "delta": delta.tolist(),
+                    # Save has no opposite state. Unsave only clears the marker.
+                    **({"delta_f64_v1": self._pack_delta(delta)} if family == "reaction" else {}),
                     "event_id": normalized["event_id"],
                 }
         elif definition.apply_once:

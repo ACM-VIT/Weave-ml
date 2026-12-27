@@ -21,6 +21,7 @@ from feedback.interactions import INTERACTIONS, get_interaction
 from feedback.v2 import (
     CONSUMER_HEARTBEAT,
     DurableFeedbackProducer,
+    FeedbackStateError,
     OrderedFeedbackApplier,
     OrderedFeedbackConsumer,
 )
@@ -126,6 +127,33 @@ def test_feedback_skips_duplicate_and_holds_version_gap():
     assert duplicate.status == "duplicate"
     assert gap.status == "gap"
     assert gap_client.upserts == []
+
+
+def test_full_dimension_reactions_fit_and_replace_legacy_adjustments_exactly():
+    user_id, repo_id = str(uuid.uuid4()), str(uuid.uuid4())
+    client = FakeQdrant(user_id, repo_id)
+    applier = OrderedFeedbackApplier(client)
+    rng = np.random.default_rng(42)
+    vectors = rng.normal(size=(257, 384))
+    vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+    old_delta = np.array(vector_delta(vectors[0], vectors[1], 0.15))
+    original = SimpleNamespace(id=user_id, vector=vectors[0].tolist(), payload={
+        LATENT_KEY: (vectors[0] + old_delta).tolist(),
+        ADJUSTMENTS_KEY: {repo_id: {"reaction": {"action": "like", "delta": old_delta.tolist()}}},
+    })
+    user = original
+    for version in range(1, 256):
+        _, user = applier.prepare(event(user_id, str(uuid.uuid4()), version, "dislike"),
+            user=user, repository_vector=lambda *_: vectors[version])
+    assert original.payload[ADJUSTMENTS_KEY][repo_id]["reaction"]["delta"] == old_delta.tolist()
+    replacement = event(user_id, repo_id, 256, "dislike")
+    _, updated = applier.prepare(replacement, user=user, repository_vector=lambda *_: vectors[-1])
+    baseline = np.array(user.payload[LATENT_KEY]) - old_delta
+    expected = baseline + vector_delta(baseline, vectors[-1], -0.15)
+    np.testing.assert_array_equal(updated.payload[LATENT_KEY], baseline + (expected / max(1., np.linalg.norm(expected)) - baseline))
+    user.payload[ADJUSTMENTS_KEY][repo_id]["reaction"]["delta_f64_v1"] = "corrupt"
+    with pytest.raises(FeedbackStateError):
+        applier.prepare(replacement, user=user, repository_vector=lambda *_: vectors[-1])
 
 
 def test_dislike_streak_keeps_new_likes_effective_and_reactions_replaceable():
