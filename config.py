@@ -90,30 +90,6 @@ QDRANT_VECTOR_NAME              = os.getenv("QDRANT_VECTOR_NAME", "repo_embeddin
 USER_PROFILES_COLLECTION_NAME   = os.getenv(
     "USER_PROFILES_COLLECTION", "user_profiles"
 )
-MAX_DOC_SCORE                   = 100
-GATE_APPROVAL_THRESHOLD         = 0.60
-MIN_STARS_PREFILTER             = 50
-MIN_README_PREFILTER            = 200
-
-
-DUPLICATE_SIMILARITY_THRESHOLD  = 0.94
-WRAPPER_SIMILARITY_THRESHOLD    = 0.85
-
-HYBRID_WEIGHTS = {
-    "readme":       0.40,
-    "description":  0.25,
-    "topics":       0.20,
-    "category":     0.10,
-    "language":     0.05,
-}
-
-NOVELTY_WEIGHTS = {
-    "semantic":   0.60,
-    "tech_stack": 0.20,
-    "category":   0.10,
-    "activity":   0.10,
-}
-
 
 # The below configuration is for the repository embedding pipeline. Environment
 # variables are used here so deployments can change models, chunking, and Qdrant

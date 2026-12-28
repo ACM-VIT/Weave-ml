@@ -199,37 +199,3 @@ def trend_velocity(repo: dict) -> float:
     if blend > 0 and r30 > 0 and r3 > r30:
         vel = min(vel + 0.15 * min((r3 - r30) / max(r30, 1), 1.0), 1.0)
     return round(vel, 4)
-
-
-def build_structured_summary(repo: dict, tags: list[str], category: str) -> str:
-    """
-    Standardizes variable-length documentation into a structured presentation blueprint.
-    Ensures that evaluating systems maintain feature-weight normalization parity.
-    """
-    name = repo.get("id", "unknown/repo").split("/")[-1]
-    lang = repo.get("primary_language", "Unknown") or "Unknown"
-    stars = repo.get("star_count", 0)
-    paras = repo.get("extracted_paragraphs", [])
-    
-    # Process text layout abstracts
-    clean_paras = [re.sub(r"<[^>]+>", " ", p).strip() for p in paras]
-    clean_paras = [re.sub(r"\s+", " ", p) for p in clean_paras if len(p) > 30]
-    
-    abstract = clean_paras[0] if clean_paras else "(No core architectural documentation synopsis available)"
-    if len(abstract) > 300:
-        abstract = abstract[:300].rsplit(" ", 1)[0] + "..."
-
-    lines = [
-        f"Repository: {name}",
-        f"Category: {category}",
-        f"Primary Language: {lang}",
-        f"Stars: {stars:,}",
-        "",
-        "Core Purpose:",
-        f"  {abstract}",
-        "",
-        "Technology Stack / Extracted Tags:",
-        f"  {', '.join(tags[:12]) if tags else 'No semantic keywords flagged'}"
-    ]
-    return "\n".join(lines)
-
